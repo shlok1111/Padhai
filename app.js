@@ -178,13 +178,20 @@ function posLabel(i) {
 $('#fab').onclick = () => {
   const body = openSheet(`
     <h3>Add to library</h3>
-    <div class="seg"><button class="on" data-m="file">Upload files</button><button data-m="link">Save a link</button></div>
-    <div id="addFile">
+    <div class="seg"><button class="on" data-m="paste">Paste text</button><button data-m="file">Upload files</button><button data-m="link">Link</button></div>
+    <div id="addPaste">
+      <p class="muted small">Paste a chat outcome, an artifact's content (Copy button in Claude), notes, a case… Markdown and HTML both work.</p>
+      <label class="f">Title (optional)</label><input id="psTitle" placeholder="Auto from first line">
+      <textarea id="psText" style="min-height:160px" placeholder="Paste here"></textarea>
+      <button class="btn" id="psClip" style="margin-top:6px">📋 Paste from clipboard</button>
+    </div>
+    <div id="addFile" class="hidden">
       <p class="muted small">PDF, HTML (downloaded artifacts), Markdown or .txt. You can pick several at once.</p>
     </div>
     <div id="addLink" class="hidden">
       <label class="f">Title</label><input id="lnTitle" placeholder="e.g. Guesstimate framework (Claude)">
-      <label class="f">URL</label><input id="lnUrl" type="url" placeholder="https://claude.ai/…">
+      <label class="f">URL</label><input id="lnUrl" type="url" placeholder="https://…">
+      <p class="muted small">Links are bookmarks only: the app can't see inside other websites, so progress isn't tracked. For Claude chats/artifacts, use <b>Paste text</b> instead.</p>
     </div>
     <label class="f">Category</label>
     <input id="addCat" list="catList" placeholder="e.g. Placement prep, Case studies, Books">
@@ -192,15 +199,27 @@ $('#fab').onclick = () => {
     <label class="f">Priority</label>
     <div class="seg" id="addPrio"><button data-p="1">High</button><button data-p="2" class="on">Medium</button><button data-p="3">Low</button></div>
     <div class="actions"><button class="btn primary" id="addGo">Choose files</button></div>`);
-  let mode = 'file', prio = 2;
+  let mode = 'paste', prio = 2;
+  $('#addGo').textContent = 'Save';
+  $('#psClip').onclick = async () => {
+    try { $('#psText').value = await navigator.clipboard.readText(); toast('Pasted'); }
+    catch { toast('Long-press the box and tap Paste instead'); $('#psText').focus(); }
+  };
   $$('.seg [data-m]', body).forEach(b => b.onclick = () => {
     mode = b.dataset.m; $$('.seg [data-m]', body).forEach(x => x.classList.toggle('on', x === b));
     $('#addFile').classList.toggle('hidden', mode !== 'file'); $('#addLink').classList.toggle('hidden', mode !== 'link');
-    $('#addGo').textContent = mode === 'file' ? 'Choose files' : 'Save link';
+    $('#addPaste').classList.toggle('hidden', mode !== 'paste');
+    $('#addGo').textContent = mode === 'file' ? 'Choose files' : 'Save';
   });
   $$('#addPrio button', body).forEach(b => b.onclick = () => { prio = +b.dataset.p; $$('#addPrio button').forEach(x => x.classList.toggle('on', x === b)); });
   $('#addGo').onclick = async () => {
     const category = $('#addCat').value.trim() || 'Uncategorised';
+    if (mode === 'paste') {
+      const text = $('#psText').value;
+      if (!text.trim()) return toast('Paste something first');
+      await saveText(text, $('#psTitle').value.trim(), category, prio);
+      closeSheet(); toast('Saved'); await refresh(); return;
+    }
     if (mode === 'link') {
       const url = $('#lnUrl').value.trim(); if (!url) return toast('Paste a URL');
       await DB.put('items', newItem({ title: $('#lnTitle').value.trim() || url, type: 'link', url, category, priority: prio }));
@@ -216,6 +235,46 @@ $('#fab').onclick = () => {
 function newItem(o) {
   return Object.assign({ id: uid(), added: Date.now(), lastOpened: 0, progress: 0, maxPage: 0, totalPages: 0,
     position: { page: 1, frac: 0 }, done: false, notes: '', size: 0, fileGone: false }, o);
+}
+
+// Pasted/shared text becomes a normal file in the library (HTML if it looks like a web page, else Markdown)
+async function saveText(text, title, category, priority) {
+  const isHtml = /^\s*(<!doctype html|<html)/i.test(text);
+  const firstLine = text.replace(/^\s*(<[^>]+>\s*)*/, '').split('\n').find(l => l.trim()) || 'Pasted note';
+  title = title || firstLine.replace(/^#+\s*|[*_`>]/g, '').trim().slice(0, 80) || 'Pasted note';
+  const blob = new Blob([text], { type: isHtml ? 'text/html' : 'text/markdown' });
+  const item = newItem({ title, type: isHtml ? 'html' : 'md', category, priority, size: blob.size });
+  await DB.put('files', { id: item.id, blob });
+  await DB.put('items', item);
+  requestPersist();
+  return item;
+}
+
+// Android "Share → Padhai": the service worker drops shared files/text into a cache "inbox";
+// on start we move them into the library under category "Inbox".
+async function processInbox() {
+  if (!('caches' in window)) return;
+  const cache = await caches.open('padhai-inbox');
+  const keys = await cache.keys();
+  let added = 0;
+  for (const req of keys.filter(r => r.url.endsWith('/meta'))) {
+    try {
+      const meta = await (await cache.match(req)).json();
+      for (const f of meta.files) {
+        const blob = await (await cache.match(f.key)).blob();
+        const file = new File([blob], f.name, { type: f.type });
+        const item = newItem({ title: f.name.replace(/\.(pdf|html?|md|markdown|txt)$/i, ''), type: typeOf(file), category: 'Inbox', priority: 2, size: f.size });
+        await DB.put('files', { id: item.id, blob: file }); await DB.put('items', item); added++;
+      }
+      const text = (meta.text || '').trim(), url = (meta.url || '').trim();
+      const onlyUrl = /^https?:\/\/\S+$/.test(text) ? text : (!text && url ? url : '');
+      if (onlyUrl) { await DB.put('items', newItem({ title: meta.title || onlyUrl, type: 'link', url: onlyUrl, category: 'Inbox', priority: 2 })); added++; }
+      else if (text) { await saveText(text + (url ? `\n\nSource: ${url}` : ''), meta.title, 'Inbox', 2); added++; }
+    } catch (e) { console.error('inbox', e); }
+  }
+  for (const k of keys) await cache.delete(k);
+  if (added) { toast(`Added ${added} shared item(s) to Inbox — tap ⋯ to set category`, 3500); await refresh(); }
+  if (location.search) history.replaceState(null, '', location.pathname);
 }
 
 async function importFiles(files, category, priority) {
@@ -867,6 +926,7 @@ async function refresh() { await loadItems(); renderLibrary(); }
   await loadItems();
   NOTES = await DB.all('notes');
   renderLibrary();
+  await processInbox();
   autoClean();
   if ('serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('sw.js');
 })();
