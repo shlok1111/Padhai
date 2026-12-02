@@ -1,0 +1,872 @@
+/* =====================================================================
+   PADHAI v1 — personal study reader (PWA)
+   Everything lives on the phone in IndexedDB. No server, no login.
+
+   Sections:
+   1. Database (IndexedDB wrapper)
+   2. Settings (localStorage)
+   3. Helpers (toast, sheet, format)
+   4. Library screen
+   5. Adding / editing items
+   6. Reader: shared (progress, resume, selection bar)
+   7. Reader: PDF engine (pdf.js, lazy page rendering)
+   8. Reader: HTML / Markdown / Text
+   9. Notebook (saved words & questions)
+   10. Meaning lookup + AI
+   11. Settings screen, storage, backup, auto-clean
+   12. Boot
+   ===================================================================== */
+
+/* ---------------- 1. DATABASE ---------------- */
+// Three stores: items (metadata, small), files (the actual PDF/HTML blobs, big),
+// notes (saved words/questions). Blobs are kept separate so the library list loads fast.
+const DB = {
+  db: null,
+  open() {
+    return new Promise((res, rej) => {
+      const req = indexedDB.open('padhai', 1);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        db.createObjectStore('items', { keyPath: 'id' });
+        db.createObjectStore('files', { keyPath: 'id' });
+        const n = db.createObjectStore('notes', { keyPath: 'id' });
+        n.createIndex('itemId', 'itemId');
+      };
+      req.onsuccess = () => { DB.db = req.result; res(); };
+      req.onerror = () => rej(req.error);
+    });
+  },
+  tx(store, mode, fn) {
+    return new Promise((res, rej) => {
+      const t = DB.db.transaction(store, mode);
+      const s = t.objectStore(store);
+      const out = fn(s);
+      t.oncomplete = () => res(out instanceof IDBRequest ? out.result : out);
+      t.onerror = () => rej(t.error);
+    });
+  },
+  all: (store) => DB.tx(store, 'readonly', s => s.getAll()),
+  get: (store, id) => DB.tx(store, 'readonly', s => s.get(id)),
+  put: (store, obj) => DB.tx(store, 'readwrite', s => s.put(obj)),
+  del: (store, id) => DB.tx(store, 'readwrite', s => s.delete(id)),
+};
+
+/* ---------------- 2. SETTINGS ---------------- */
+const SETTINGS_KEY = 'padhai.settings';
+const S = Object.assign({
+  theme: 'light', pdfInvert: true, sort: 'priority', zoom: 1, fontSize: 18,
+  aiKey: '', aiModel: 'gemini-2.5-flash', cleanCat: '', cleanDays: '',
+}, JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}'));
+const saveSettings = () => localStorage.setItem(SETTINGS_KEY, JSON.stringify(S));
+
+/* ---------------- 3. HELPERS ---------------- */
+const $ = (s, el = document) => el.querySelector(s);
+const $$ = (s, el = document) => [...el.querySelectorAll(s)];
+const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const fmtSize = (b) => !b ? '—' : b > 1e9 ? (b / 1e9).toFixed(2) + ' GB' : b > 1e6 ? (b / 1e6).toFixed(1) + ' MB' : Math.max(1, Math.round(b / 1e3)) + ' KB';
+const ago = (t) => {
+  if (!t) return 'never opened';
+  const d = (Date.now() - t) / 1000;
+  if (d < 60) return 'just now'; if (d < 3600) return Math.floor(d / 60) + 'm ago';
+  if (d < 86400) return Math.floor(d / 3600) + 'h ago'; return Math.floor(d / 86400) + 'd ago';
+};
+const PRIO = { 1: 'High', 2: 'Medium', 3: 'Low' };
+const debounce = (fn, ms) => { let t; return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); }; };
+
+function toast(msg, ms = 2200) {
+  const t = $('#toast'); t.textContent = msg; t.classList.remove('hidden');
+  clearTimeout(toast._t); toast._t = setTimeout(() => t.classList.add('hidden'), ms);
+}
+function openSheet(html) {
+  $('#sheetBody').innerHTML = html;
+  $('#sheet').classList.remove('hidden'); $('#sheetBackdrop').classList.remove('hidden');
+  $('#sheet').scrollTop = 0;
+  return $('#sheetBody');
+}
+function closeSheet() { $('#sheet').classList.add('hidden'); $('#sheetBackdrop').classList.add('hidden'); }
+$('#sheetBackdrop').onclick = closeSheet;
+
+async function copyText(text) {
+  try { await navigator.clipboard.writeText(text); toast('Copied'); }
+  catch { const ta = document.createElement('textarea'); ta.value = text; document.body.appendChild(ta); ta.select(); document.execCommand('copy'); ta.remove(); toast('Copied'); }
+}
+function typeOf(file) {
+  const n = file.name.toLowerCase();
+  if (n.endsWith('.pdf') || file.type === 'application/pdf') return 'pdf';
+  if (n.endsWith('.html') || n.endsWith('.htm')) return 'html';
+  if (n.endsWith('.md') || n.endsWith('.markdown')) return 'md';
+  return 'txt';
+}
+
+/* ---------------- 4. LIBRARY ---------------- */
+let ITEMS = [];          // cached metadata of all items
+let activeCat = 'All';
+let query = '';
+
+async function loadItems() { ITEMS = await DB.all('items'); }
+
+function categories() {
+  const set = new Set(ITEMS.map(i => i.category || 'Uncategorised'));
+  return ['All', ...[...set].sort()];
+}
+
+function sortItems(list) {
+  const by = {
+    // Study order: unfinished first → priority → closer-to-done first → recently opened
+    priority: (a, b) => (a.done - b.done) || (a.priority - b.priority) || (b.progress - a.progress) || ((b.lastOpened || 0) - (a.lastOpened || 0)),
+    recent: (a, b) => (b.lastOpened || 0) - (a.lastOpened || 0),
+    progress: (a, b) => (a.done - b.done) || (a.progress - b.progress),
+    added: (a, b) => b.added - a.added,
+    size: (a, b) => (b.size || 0) - (a.size || 0),
+  }[S.sort];
+  return list.slice().sort(by);
+}
+
+function renderLibrary() {
+  // Category chips
+  $('#categoryChips').innerHTML = categories().map(c =>
+    `<button class="chip ${c === activeCat ? 'active' : ''}" data-c="${esc(c)}">${esc(c)}</button>`).join('');
+  $$('#categoryChips .chip').forEach(b => b.onclick = () => { activeCat = b.dataset.c; renderLibrary(); });
+
+  // Continue card = most recently opened unfinished item
+  const last = ITEMS.filter(i => i.lastOpened && !i.done).sort((a, b) => b.lastOpened - a.lastOpened)[0];
+  $('#continueCard').innerHTML = last && !query ? `
+    <div class="continue" data-id="${last.id}">
+      <div class="label">Continue reading</div>
+      <div class="title">${esc(last.title)}</div>
+      <div class="bar"><div style="width:${last.progress}%"></div></div>
+      <div class="meta">${last.progress}% · ${posLabel(last)} · ${ago(last.lastOpened)}</div>
+    </div>` : '';
+  if (last) $('#continueCard .continue')?.addEventListener('click', () => openReader(last.id));
+
+  // List
+  let list = ITEMS;
+  if (activeCat !== 'All') list = list.filter(i => (i.category || 'Uncategorised') === activeCat);
+  if (query) list = list.filter(i => i.title.toLowerCase().includes(query));
+  list = sortItems(list);
+  $('#itemCount').textContent = `${list.length} item${list.length === 1 ? '' : 's'}`;
+  $('#emptyState').classList.toggle('hidden', ITEMS.length > 0);
+  $('#itemList').innerHTML = list.map(i => `
+    <li class="item ${i.done ? 'done' : ''}" data-id="${i.id}">
+      <div class="badge">${i.type.toUpperCase()}</div>
+      <div class="body">
+        <div class="t">${esc(i.title)}</div>
+        <div class="m">
+          <span class="prio prio-${i.priority}">${PRIO[i.priority]}</span>
+          <span>${esc(i.category || 'Uncategorised')}</span>
+          <span>${i.done ? '✓ Done' : i.progress + '%'}</span>
+          ${i.fileGone ? '<span>file cleaned</span>' : ''}
+        </div>
+        <div class="pbar"><div style="width:${i.done ? 100 : i.progress}%"></div></div>
+      </div>
+      <button class="more" data-more="${i.id}" aria-label="Edit">⋯</button>
+    </li>`).join('');
+  $$('#itemList .item').forEach(li => li.onclick = (e) => {
+    if (e.target.dataset.more) { e.stopPropagation(); editItem(e.target.dataset.more); return; }
+    openReader(li.dataset.id);
+  });
+}
+
+function posLabel(i) {
+  if (i.type === 'pdf') return `page ${i.position?.page || 1} of ${i.totalPages || '?'}`;
+  if (i.type === 'link') return 'link';
+  return `${i.progress}% scrolled`;
+}
+
+/* ---------------- 5. ADD / EDIT ---------------- */
+$('#fab').onclick = () => {
+  const body = openSheet(`
+    <h3>Add to library</h3>
+    <div class="seg"><button class="on" data-m="file">Upload files</button><button data-m="link">Save a link</button></div>
+    <div id="addFile">
+      <p class="muted small">PDF, HTML (downloaded artifacts), Markdown or .txt. You can pick several at once.</p>
+    </div>
+    <div id="addLink" class="hidden">
+      <label class="f">Title</label><input id="lnTitle" placeholder="e.g. Guesstimate framework (Claude)">
+      <label class="f">URL</label><input id="lnUrl" type="url" placeholder="https://claude.ai/…">
+    </div>
+    <label class="f">Category</label>
+    <input id="addCat" list="catList" placeholder="e.g. Placement prep, Case studies, Books">
+    <datalist id="catList">${categories().slice(1).map(c => `<option value="${esc(c)}">`).join('')}</datalist>
+    <label class="f">Priority</label>
+    <div class="seg" id="addPrio"><button data-p="1">High</button><button data-p="2" class="on">Medium</button><button data-p="3">Low</button></div>
+    <div class="actions"><button class="btn primary" id="addGo">Choose files</button></div>`);
+  let mode = 'file', prio = 2;
+  $$('.seg [data-m]', body).forEach(b => b.onclick = () => {
+    mode = b.dataset.m; $$('.seg [data-m]', body).forEach(x => x.classList.toggle('on', x === b));
+    $('#addFile').classList.toggle('hidden', mode !== 'file'); $('#addLink').classList.toggle('hidden', mode !== 'link');
+    $('#addGo').textContent = mode === 'file' ? 'Choose files' : 'Save link';
+  });
+  $$('#addPrio button', body).forEach(b => b.onclick = () => { prio = +b.dataset.p; $$('#addPrio button').forEach(x => x.classList.toggle('on', x === b)); });
+  $('#addGo').onclick = async () => {
+    const category = $('#addCat').value.trim() || 'Uncategorised';
+    if (mode === 'link') {
+      const url = $('#lnUrl').value.trim(); if (!url) return toast('Paste a URL');
+      await DB.put('items', newItem({ title: $('#lnTitle').value.trim() || url, type: 'link', url, category, priority: prio }));
+      closeSheet(); await refresh(); return;
+    }
+    const input = $('#fileInput');
+    input.value = '';
+    input.onchange = () => importFiles([...input.files], category, prio);
+    input.click();
+  };
+};
+
+function newItem(o) {
+  return Object.assign({ id: uid(), added: Date.now(), lastOpened: 0, progress: 0, maxPage: 0, totalPages: 0,
+    position: { page: 1, frac: 0 }, done: false, notes: '', size: 0, fileGone: false }, o);
+}
+
+async function importFiles(files, category, priority) {
+  if (!files.length) return;
+  closeSheet(); toast(`Adding ${files.length} file(s)…`, 60000);
+  for (const f of files) {
+    const item = newItem({ title: f.name.replace(/\.(pdf|html?|md|markdown|txt)$/i, ''), type: typeOf(f), category, priority, size: f.size });
+    try {
+      await DB.put('files', { id: item.id, blob: f });   // store the raw file
+      await DB.put('items', item);
+    } catch (e) {
+      toast('Could not save ' + f.name + ': ' + (e.name === 'QuotaExceededError' ? 'phone storage full' : e.message), 5000);
+      return;
+    }
+  }
+  requestPersist();   // first save is a good moment to ask the browser not to evict our data
+  toast(`Added ${files.length} file(s)`); await refresh();
+}
+
+async function editItem(id) {
+  const i = ITEMS.find(x => x.id === id); if (!i) return;
+  const body = openSheet(`
+    <h3>Edit</h3>
+    <label class="f">Title</label><input id="edTitle" value="${esc(i.title)}">
+    <label class="f">Category</label><input id="edCat" list="catList2" value="${esc(i.category)}">
+    <datalist id="catList2">${categories().slice(1).map(c => `<option value="${esc(c)}">`).join('')}</datalist>
+    <label class="f">Priority</label>
+    <div class="seg" id="edPrio">${[1, 2, 3].map(p => `<button data-p="${p}" class="${i.priority === p ? 'on' : ''}">${PRIO[p]}</button>`).join('')}</div>
+    <label class="f">Progress: <b id="edPv">${i.progress}</b>%</label>
+    <input type="range" id="edProg" min="0" max="100" value="${i.progress}">
+    ${i.type === 'link' ? `<label class="f">URL</label><input id="edUrl" value="${esc(i.url)}">` : ''}
+    <p class="muted small">${i.type.toUpperCase()} · ${fmtSize(i.size)} · added ${new Date(i.added).toLocaleDateString()}</p>
+    <div class="actions">
+      <button class="btn" id="edDone">${i.done ? 'Mark unfinished' : 'Mark done ✓'}</button>
+      <button class="btn danger" id="edDel">Delete</button>
+      <button class="btn primary" id="edSave">Save</button>
+    </div>`);
+  let prio = i.priority;
+  $$('#edPrio button', body).forEach(b => b.onclick = () => { prio = +b.dataset.p; $$('#edPrio button').forEach(x => x.classList.toggle('on', x === b)); });
+  $('#edProg').oninput = (e) => $('#edPv').textContent = e.target.value;
+  $('#edSave').onclick = async () => {
+    Object.assign(i, { title: $('#edTitle').value.trim() || i.title, category: $('#edCat').value.trim() || 'Uncategorised', priority: prio, progress: +$('#edProg').value });
+    if (i.type === 'link') i.url = $('#edUrl').value.trim();
+    await DB.put('items', i); closeSheet(); refresh();
+  };
+  $('#edDone').onclick = async () => { i.done = !i.done; if (i.done) i.progress = 100; await DB.put('items', i); closeSheet(); refresh(); };
+  $('#edDel').onclick = async () => {
+    if (!confirm(`Delete "${i.title}"? Its saved words/questions stay in the Notebook.`)) return;
+    await DB.del('files', i.id); await DB.del('items', i.id); closeSheet(); refresh(); updateStorage();
+  };
+}
+
+/* ---------------- 6. READER (shared) ---------------- */
+// `R` holds state for whatever is currently open.
+let R = null;
+
+async function openReader(id) {
+  const item = ITEMS.find(x => x.id === id); if (!item) return;
+  if (item.type === 'link') return openLink(item);
+  item.lastOpened = Date.now(); await DB.put('items', item);
+  R = { item, cleanup: [] };
+  $('#readerTitle').textContent = item.title;
+  $('#readerBody').innerHTML = '';
+  $('#reader').classList.remove('hidden');
+  history.pushState({ reader: id }, '');           // so Android back button closes the reader
+  updateNoteCount();
+  if (item.fileGone) { $('#readerBody').innerHTML = `<div class="link-view"><p>The file isn't on this phone any more (auto-cleaned, or restored from a backup).</p><p class="muted">Your notes and progress are kept in the Notebook. Add the file again to read it.</p></div>`; return; }
+  const rec = await DB.get('files', id);
+  if (!rec) { $('#readerBody').innerHTML = `<div class="link-view">File missing.</div>`; return; }
+  try {
+    if (item.type === 'pdf') await openPdf(rec.blob);
+    else await openTextLike(rec.blob, item.type);
+  } catch (e) {
+    console.error(e);
+    $('#readerBody').innerHTML = `<div class="link-view"><p>Couldn't open this file.</p><p class="muted small">${esc(e.message)}</p></div>`;
+  }
+}
+
+function openLink(item) {
+  item.lastOpened = Date.now(); DB.put('items', item);
+  window.open(item.url, '_blank', 'noopener');
+  setTimeout(() => { toast('Update progress from ⋯ when you come back'); refresh(); }, 400);
+}
+
+async function closeReader() {
+  if (!R) return;
+  await saveProgress(true);
+  R.cleanup.forEach(fn => fn());
+  if (R.pdf) R.pdf.destroy();
+  R = null;
+  $('#reader').classList.add('hidden'); $('#readerBody').innerHTML = ''; hideSelBar();
+  refresh();
+}
+$('#readerBack').onclick = () => history.back();
+// Android back button: first closes an open panel, then the reader.
+window.addEventListener('popstate', () => {
+  if (!$('#sheet').classList.contains('hidden')) { closeSheet(); if (R) history.pushState({ reader: R.item.id }, ''); return; }
+  if (R) closeReader();
+});
+
+// Called whenever position changes. Writes to DB at most every ~1.5s (debounced).
+function setPosition(pos, progress) {
+  const i = R.item;
+  i.position = Object.assign(i.position || {}, pos);
+  i.progress = Math.max(i.done ? 100 : 0, Math.min(100, Math.round(progress)));
+  $('#readerProgress').style.width = i.progress + '%';
+  $('#readerPos').textContent = i.type === 'pdf' ? `Page ${pos.page} / ${i.totalPages} · ${i.progress}% read` : `${i.progress}%`;
+  saveProgressDebounced();
+}
+async function saveProgress() { if (R) await DB.put('items', R.item); }
+const saveProgressDebounced = debounce(saveProgress, 1500);
+document.addEventListener('visibilitychange', () => { if (document.hidden) saveProgress(); });
+
+// Display options (zoom for PDF, font size for text)
+$('#readerDisplay').onclick = () => {
+  const isPdf = R?.item.type === 'pdf';
+  const body = openSheet(`
+    <h3>Display</h3>
+    <label class="f">${isPdf ? 'Zoom' : 'Text size'}</label>
+    <div class="seg"><button id="dMinus">A−</button><button id="dReset">Reset</button><button id="dPlus">A+</button></div>
+    <label class="f">Theme</label>
+    <div class="seg">${['light', 'sepia', 'dark'].map(t => `<button data-t="${t}" class="${S.theme === t ? 'on' : ''}">${t[0].toUpperCase() + t.slice(1)}</button>`).join('')}</div>
+    ${isPdf ? `<label class="f">Go to page</label><div class="seg"><input id="dPage" type="number" min="1" max="${R.item.totalPages}" placeholder="1–${R.item.totalPages}"><button id="dGo">Go</button></div>` : ''}
+    <div class="actions"><button class="btn" id="dDone">${R?.item.done ? 'Mark unfinished' : 'Mark this done ✓'}</button></div>`);
+  const step = (d) => {
+    if (isPdf) { S.zoom = d === 0 ? 1 : Math.min(3, Math.max(0.6, +(S.zoom + d * 0.15).toFixed(2))); saveSettings(); pdfRelayout(); }
+    else { S.fontSize = d === 0 ? 18 : Math.min(30, Math.max(13, S.fontSize + d)); saveSettings(); applyFontSize(); }
+  };
+  $('#dMinus').onclick = () => step(-1); $('#dPlus').onclick = () => step(1); $('#dReset').onclick = () => step(0);
+  $$('[data-t]', body).forEach(b => b.onclick = () => { setTheme(b.dataset.t); $$('[data-t]', body).forEach(x => x.classList.toggle('on', x === b)); });
+  if (isPdf) $('#dGo').onclick = () => { const p = +$('#dPage').value; if (p) { pdfGoTo(p); closeSheet(); } };
+  $('#dDone').onclick = async () => { R.item.done = !R.item.done; if (R.item.done) R.item.progress = 100; await saveProgress(); closeSheet(); toast(R.item.done ? 'Marked done' : 'Marked unfinished'); };
+};
+$('.reader-title').onclick = () => $('#readerDisplay').click();
+
+/* ----- Selection bar: appears when you select text in any document ----- */
+let lastSel = null;   // {text, page, context}
+function onSelection(doc, pageResolver, contextResolver) {
+  const handler = () => {
+    const sel = doc.getSelection();
+    const text = sel ? sel.toString().trim() : '';
+    if (text && text.length < 2000) {
+      const anchor = sel.anchorNode;
+      lastSel = { text, page: pageResolver(anchor), context: contextResolver ? contextResolver(anchor, text) : '' };
+      showSelBar();
+    } else {
+      // small delay: on phones, tapping the bar can clear the selection before the tap registers
+      clearTimeout(onSelection._t); onSelection._t = setTimeout(hideSelBar, 600);
+    }
+  };
+  doc.addEventListener('selectionchange', handler);
+  R.cleanup.push(() => doc.removeEventListener('selectionchange', handler));
+}
+function showSelBar() { clearTimeout(onSelection._t); $('#selBar').classList.remove('hidden'); }
+function hideSelBar() { $('#selBar').classList.add('hidden'); }
+
+$$('#selBar button').forEach(b => {
+  // pointerdown + preventDefault keeps the text selected while tapping
+  b.addEventListener('pointerdown', e => e.preventDefault());
+  b.addEventListener('click', () => selAction(b.dataset.act));
+});
+async function selAction(act) {
+  if (!lastSel || !R) return;
+  const s = lastSel;
+  if (act === 'copy') return copyText(s.text);
+  if (act === 'word') { await addNote({ kind: 'word', text: s.text, page: s.page, context: s.context }); return toast('Saved to Notebook → Words'); }
+  if (act === 'question') return askQuestionSheet(s);
+  if (act === 'meaning') return showMeaning(s);
+  if (act === 'ai') return askAI({ question: `Explain this in simple terms: "${s.text}"`, selection: s.text, context: s.context, page: s.page, item: R.item });
+}
+
+function askQuestionSheet(s) {
+  openSheet(`
+    <h3>Save a question</h3>
+    ${s?.text ? `<div class="quote">${esc(s.text.slice(0, 300))}</div>` : ''}
+    <label class="f">Your question</label>
+    <textarea id="qText" placeholder="What do I want to ask about this?">${s?.text ? '' : ''}</textarea>
+    <div class="actions">
+      <button class="btn" id="qSave">Save for later</button>
+      <button class="btn primary" id="qAsk">Save & ask AI</button>
+    </div>`);
+  setTimeout(() => $('#qText').focus(), 50);
+  const save = async () => {
+    const q = $('#qText').value.trim() || (s?.text ? `What does this mean: "${s.text}"` : '');
+    if (!q) return null;
+    return addNote({ kind: 'question', text: q, quote: s?.text || '', page: s?.page, context: s?.context || '' });
+  };
+  $('#qSave').onclick = async () => { if (await save()) { closeSheet(); toast('Saved to Notebook → Questions'); } };
+  $('#qAsk').onclick = async () => {
+    const note = await save(); if (!note) return;
+    askAI({ question: note.text, selection: note.quote, context: note.context, page: note.page, item: R?.item, noteId: note.id });
+  };
+}
+
+/* ---------------- 7. PDF ENGINE ---------------- */
+// Strategy: create an empty placeholder <div> for every page with the right height,
+// then only render pages near the screen (IntersectionObserver). Far-away pages are
+// cleared to keep memory low — important for 300+ page books on a phone.
+pdfjsLib.GlobalWorkerOptions.workerSrc = 'lib/pdf.worker.min.js';
+
+async function openPdf(blob) {
+  const data = new Uint8Array(await blob.arrayBuffer());
+  const pdf = await pdfjsLib.getDocument({ data }).promise;
+  R.pdf = pdf; R.pageText = {}; R.rendered = new Map();
+  R.item.totalPages = pdf.numPages;
+  const first = await pdf.getPage(1);
+  R.baseVp = first.getViewport({ scale: 1 });       // assume page 1's shape for all placeholders
+  R.pageSizes = {};                                  // real sizes filled in as pages render
+
+  const wrap = document.createElement('div'); wrap.className = 'pdf-pages';
+  for (let n = 1; n <= pdf.numPages; n++) {
+    const d = document.createElement('div'); d.className = 'pdf-page'; d.dataset.page = n;
+    d.innerHTML = `<span class="pnum">${n}</span>`;
+    wrap.appendChild(d);
+  }
+  $('#readerBody').appendChild(wrap);
+  R.wrap = wrap;
+  sizePlaceholders();
+
+  const io = new IntersectionObserver(entries => {
+    for (const e of entries) {
+      const n = +e.target.dataset.page;
+      if (e.isIntersecting) renderPage(n); else unrenderPage(n);
+    }
+  }, { root: $('#readerBody'), rootMargin: '1200px 0px' });
+  $$('.pdf-page', wrap).forEach(p => io.observe(p));
+  R.cleanup.push(() => io.disconnect());
+
+  // track current page on scroll
+  const body = $('#readerBody');
+  const onScroll = () => { if (!R.ticking) { R.ticking = true; requestAnimationFrame(() => { R.ticking = false; trackPdfPage(); }); } };
+  body.addEventListener('scroll', onScroll, { passive: true });
+  R.cleanup.push(() => body.removeEventListener('scroll', onScroll));
+
+  // re-fit when phone rotates
+  const onResize = debounce(pdfRelayout, 250);
+  window.addEventListener('resize', onResize); R.cleanup.push(() => window.removeEventListener('resize', onResize));
+
+  onSelection(document,
+    (node) => { const el = node?.nodeType === 1 ? node : node?.parentElement; return +(el?.closest('.pdf-page')?.dataset.page) || R.curPage; },
+    (node, text) => pageContext(+((node?.nodeType === 1 ? node : node?.parentElement)?.closest('.pdf-page')?.dataset.page) || R.curPage, text));
+
+  // resume where you left off
+  pdfGoTo(R.item.position?.page || 1, R.item.position?.offset || 0);
+  trackPdfPage();
+}
+
+function pageScale(n) {
+  const vp = R.pageSizes[n] || R.baseVp;
+  const avail = Math.min($('#readerBody').clientWidth, 1100) - 8;
+  return (avail / vp.width) * S.zoom;
+}
+function sizePlaceholders() {
+  $$('.pdf-page', R.wrap).forEach(d => {
+    const n = +d.dataset.page, vp = R.pageSizes[n] || R.baseVp, s = pageScale(n);
+    d.style.width = Math.floor(vp.width * s) + 'px'; d.style.height = Math.floor(vp.height * s) + 'px';
+  });
+}
+function pdfRelayout() {
+  if (!R?.pdf) return;
+  const keep = R.curPage || 1;
+  for (const n of [...R.rendered.keys()]) unrenderPage(n);
+  sizePlaceholders(); pdfGoTo(keep);
+}
+
+async function renderPage(n) {
+  if (R.rendered.has(n)) return;
+  R.rendered.set(n, 'loading');
+  const pdf = R.pdf;
+  const page = await pdf.getPage(n);
+  if (!R || R.pdf !== pdf || R.rendered.get(n) !== 'loading') return;
+  const base = page.getViewport({ scale: 1 });
+  if (!R.pageSizes[n] && (Math.abs(base.width - R.baseVp.width) > 1 || Math.abs(base.height - R.baseVp.height) > 1)) {
+    R.pageSizes[n] = base; sizePlaceholders();
+  }
+  const scale = pageScale(n), vp = page.getViewport({ scale });
+  const dpr = Math.min(window.devicePixelRatio || 1, 2.5);       // sharp text without huge memory use
+  const holder = R.wrap.querySelector(`[data-page="${n}"]`);
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.floor(vp.width * dpr); canvas.height = Math.floor(vp.height * dpr);
+  const task = page.render({ canvasContext: canvas.getContext('2d'), viewport: vp, transform: dpr !== 1 ? [dpr, 0, 0, dpr, 0, 0] : null });
+  R.rendered.set(n, { task, canvas });
+  try { await task.promise; } catch { return; }
+  if (!R || R.rendered.get(n)?.canvas !== canvas) return;
+  holder.querySelectorAll('canvas,.textLayer').forEach(x => x.remove());
+  holder.prepend(canvas);
+  // invisible text layer on top of the image so you can select/copy words
+  const tc = await page.getTextContent();
+  R.pageText[n] = tc.items.map(i => i.str).join(' ').replace(/\s+/g, ' ');
+  const tl = document.createElement('div'); tl.className = 'textLayer';
+  tl.style.setProperty('--scale-factor', vp.scale);
+  holder.appendChild(tl);
+  pdfjsLib.renderTextLayer({ textContentSource: tc, container: tl, viewport: vp });
+}
+function unrenderPage(n) {
+  const r = R?.rendered.get(n); if (!r) return;
+  if (r.task) r.task.cancel();
+  if (r.canvas) { r.canvas.width = 0; r.canvas.height = 0; }
+  R.rendered.delete(n);
+  const holder = R.wrap.querySelector(`[data-page="${n}"]`);
+  holder?.querySelectorAll('canvas,.textLayer').forEach(x => x.remove());
+}
+
+function trackPdfPage() {
+  if (!R?.wrap) return;
+  const body = $('#readerBody'), mid = body.scrollTop + body.clientHeight * 0.35;
+  const pages = R.wrap.children;
+  let lo = 0, hi = pages.length - 1;                 // binary search: last page whose top <= mid
+  while (lo < hi) { const m = (lo + hi + 1) >> 1; if (pages[m].offsetTop <= mid) lo = m; else hi = m - 1; }
+  const n = lo + 1, el = pages[lo];
+  const offset = (body.scrollTop - el.offsetTop) / el.offsetHeight;   // where inside the page you are
+  R.curPage = n;
+  const i = R.item;
+  i.maxPage = Math.max(i.maxPage || 0, n);
+  // "% read" = furthest page reached (bottom of book counts as 100)
+  const atEnd = body.scrollTop + body.clientHeight >= body.scrollHeight - 140;
+  const prog = atEnd ? 100 : (i.maxPage / i.totalPages) * 100;
+  setPosition({ page: n, offset: +offset.toFixed(3) }, i.totalPages === 1 ? (atEnd ? 100 : 50) : Math.min(prog, atEnd ? 100 : 99));
+}
+function pdfGoTo(n, offset = 0) {
+  n = Math.max(1, Math.min(n, R.item.totalPages));
+  const el = R.wrap.querySelector(`[data-page="${n}"]`);
+  $('#readerBody').scrollTop = el.offsetTop + Math.max(0, offset) * el.offsetHeight;
+}
+function pageContext(n, sel) {
+  const t = R.pageText?.[n] || ''; const at = t.indexOf(sel.slice(0, 40));
+  if (at < 0) return t.slice(0, 1500);
+  return t.slice(Math.max(0, at - 700), at + sel.length + 700);
+}
+
+/* ---------------- 8. HTML / MARKDOWN / TEXT ---------------- */
+async function openTextLike(blob, type) {
+  const raw = await blob.text();
+  const body = $('#readerBody');
+  if (type === 'html') {
+    // Downloaded artifacts are full web pages: show them in an iframe so their own styles work.
+    // NOTE: scripts are allowed so interactive artifacts work. Only add files you trust.
+    const fr = document.createElement('iframe');
+    fr.setAttribute('sandbox', 'allow-same-origin allow-scripts allow-popups allow-forms');
+    fr.srcdoc = raw;
+    body.appendChild(fr);
+    await new Promise(r => fr.onload = r);
+    const win = fr.contentWindow, doc = fr.contentDocument;
+    R.frame = fr;
+    applyFontSize();
+    const scroller = () => doc.scrollingElement || doc.documentElement;
+    const track = () => {
+      const s = scroller(), max = s.scrollHeight - win.innerHeight;
+      const frac = max > 0 ? s.scrollTop / max : 1;
+      setPosition({ frac: +frac.toFixed(4) }, furthest(frac));
+    };
+    win.addEventListener('scroll', debounce(track, 120), { passive: true });
+    const restore = () => { const s = scroller(); s.scrollTop = (R.item.position?.frac || 0) * (s.scrollHeight - win.innerHeight); };
+    restore(); setTimeout(restore, 400); setTimeout(() => { restore(); track(); }, 1200);   // re-apply after fonts/images load
+    onSelection(doc, () => null, (node, text) => surround(doc.body.innerText, text));
+    return;
+  }
+  // Markdown and plain text render directly in the app with our reading styles
+  const div = document.createElement('article'); div.className = 'prose';
+  div.innerHTML = type === 'md' ? marked.parse(raw) : `<pre>${esc(raw)}</pre>`;
+  body.appendChild(div);
+  applyFontSize();
+  const track = () => {
+    const max = body.scrollHeight - body.clientHeight;
+    const frac = max > 0 ? body.scrollTop / max : 1;
+    setPosition({ frac: +frac.toFixed(4) }, furthest(frac));
+  };
+  const onScroll = debounce(track, 120);
+  body.addEventListener('scroll', onScroll, { passive: true });
+  R.cleanup.push(() => body.removeEventListener('scroll', onScroll));
+  body.scrollTop = (R.item.position?.frac || 0) * (body.scrollHeight - body.clientHeight);
+  track();
+  onSelection(document, () => null, (node, text) => surround(div.innerText, text));
+}
+// % read = furthest point you've scrolled to, so scrolling back up doesn't reduce it
+function furthest(frac) { R.item.maxFrac = Math.max(R.item.maxFrac || 0, frac); return R.item.maxFrac > 0.985 ? 100 : R.item.maxFrac * 100; }
+function surround(full, sel) {
+  const at = full.indexOf(sel.slice(0, 40));
+  return at < 0 ? full.slice(0, 1500) : full.slice(Math.max(0, at - 700), at + sel.length + 700);
+}
+function applyFontSize() {
+  if (!R) return;
+  const prose = $('#readerBody .prose'); if (prose) prose.style.fontSize = S.fontSize + 'px';
+  if (R.frame?.contentDocument?.body) R.frame.contentDocument.body.style.zoom = (S.fontSize / 18).toFixed(2);
+}
+
+/* ---------------- 9. NOTEBOOK ---------------- */
+let NOTES = [];
+let noteFilter = 'all';
+
+async function addNote(o) {
+  const n = Object.assign({ id: uid(), created: Date.now(), answer: '', itemId: R?.item.id || '', itemTitle: R?.item.title || '', page: null, context: '' }, o);
+  await DB.put('notes', n); NOTES.push(n); updateNoteCount(); return n;
+}
+function updateNoteCount() {
+  if (!R) return;
+  const c = NOTES.filter(n => n.itemId === R.item.id).length;
+  $('#noteCount').textContent = c || '';
+}
+
+function noteCard(n, opts = {}) {
+  const src = n.itemTitle ? `${esc(n.itemTitle)}${n.page ? ' · p.' + n.page : ''}` : '';
+  return `<li class="note" data-id="${n.id}">
+    <div class="kind">${n.kind}${n.answer ? '' : n.kind !== 'note' ? ' · unanswered' : ''}</div>
+    ${n.quote ? `<div class="quote small">${esc(n.quote.slice(0, 200))}</div>` : ''}
+    <div class="text">${esc(n.text)}</div>
+    ${src && !opts.hideSrc ? `<div class="src" data-open="${n.itemId}" data-page="${n.page || ''}">${src}</div>` : ''}
+    <textarea data-ans="${n.id}" placeholder="${n.kind === 'word' ? 'Meaning…' : n.kind === 'note' ? 'Note…' : 'Answer…'}">${esc(n.answer)}</textarea>
+    <div class="actions">
+      ${n.kind === 'word' ? `<button data-a="meaning">Meaning</button>` : ''}
+      ${n.kind !== 'note' ? `<button data-a="ai">Ask AI</button>` : ''}
+      <button data-a="copy">Copy</button>
+      <button data-a="del">Delete</button>
+    </div>
+  </li>`;
+}
+function wireNotes(container) {
+  $$('textarea[data-ans]', container).forEach(t => t.oninput = debounce(async () => {
+    const n = NOTES.find(x => x.id === t.dataset.ans); n.answer = t.value; await DB.put('notes', n);
+  }, 500));
+  $$('.note', container).forEach(li => {
+    const n = NOTES.find(x => x.id === li.dataset.id);
+    $$('[data-a]', li).forEach(b => b.onclick = async () => {
+      const a = b.dataset.a;
+      if (a === 'copy') copyText(n.text + (n.answer ? '\n\n' + n.answer : ''));
+      if (a === 'del') { if (!confirm('Delete this?')) return; await DB.del('notes', n.id); NOTES = NOTES.filter(x => x !== n); li.remove(); updateNoteCount(); }
+      if (a === 'meaning') showMeaning({ text: n.text, noteId: n.id });
+      if (a === 'ai') askAI({ question: n.kind === 'word' ? `Explain "${n.text}" in simple terms with an example.` : n.text, selection: n.quote || '', context: n.context, page: n.page, item: ITEMS.find(i => i.id === n.itemId), noteId: n.id });
+    });
+    const src = $('[data-open]', li);
+    if (src) src.onclick = async () => {
+      const it = ITEMS.find(i => i.id === src.dataset.open); if (!it) return toast('Source was deleted');
+      if (src.dataset.page && it.type === 'pdf') { it.position = { page: +src.dataset.page, offset: 0 }; await DB.put('items', it); }
+      closeSheet(); if (R) await closeReader(); openReader(it.id);
+    };
+  });
+}
+
+function renderNotebook() {
+  let list = NOTES.slice().sort((a, b) => b.created - a.created);
+  if (noteFilter === 'open') list = list.filter(n => n.kind !== 'note' && !n.answer);
+  else if (noteFilter !== 'all') list = list.filter(n => n.kind === noteFilter);
+  $('#noteList').innerHTML = list.map(n => noteCard(n)).join('');
+  $('#notesEmpty').classList.toggle('hidden', list.length > 0);
+  wireNotes($('#noteList'));
+}
+$$('#noteFilters .chip').forEach(c => c.onclick = () => {
+  noteFilter = c.dataset.f; $$('#noteFilters .chip').forEach(x => x.classList.toggle('active', x === c)); renderNotebook();
+});
+
+// Per-document notes panel inside the reader (includes a free notes box for case answers)
+$('#readerNotes').onclick = () => {
+  if (!R) return;
+  const mine = NOTES.filter(n => n.itemId === R.item.id).sort((a, b) => (a.page || 0) - (b.page || 0) || a.created - b.created);
+  const body = openSheet(`
+    <h3>Notes for this document</h3>
+    <label class="f">Your notes / case answers (autosaves)</label>
+    <textarea id="docNotes" style="min-height:140px" placeholder="Write your answer to the case, key takeaways, frameworks…">${esc(R.item.notes || '')}</textarea>
+    <div class="actions"><button class="btn" id="newQ">＋ Question</button><button class="btn" id="newN">＋ Note${R.item.type === 'pdf' ? ' on this page' : ''}</button></div>
+    <ul class="note-list" style="margin-top:14px">${mine.map(n => noteCard(n, { hideSrc: false })).join('') || '<p class="muted">Nothing saved yet. Select text while reading to save words or questions.</p>'}</ul>`);
+  $('#docNotes').oninput = debounce(async (e) => { R.item.notes = e.target.value; await saveProgress(); }, 500);
+  $('#newQ').onclick = () => askQuestionSheet({ text: '', page: R.curPage || null, context: R.curPage ? R.pageText?.[R.curPage]?.slice(0, 1500) : '' });
+  $('#newN').onclick = async () => {
+    const t = prompt('Note:'); if (!t) return;
+    await addNote({ kind: 'note', text: t, page: R.curPage || null }); $('#readerNotes').click();
+  };
+  wireNotes(body);
+};
+
+/* ---------------- 10. MEANING + AI ---------------- */
+// Free dictionary API (no key needed) for single words; falls back to Google.
+async function showMeaning(s) {
+  const word = s.text.trim().split(/\s+/).length <= 3 ? s.text.trim().replace(/[^\p{L}\p{N}\s'-]/gu, '') : '';
+  const body = openSheet(`<h3>${esc(word || 'Meaning')}</h3><div class="answer" id="mAns">Looking up…</div>
+    <div class="actions">
+      <button class="btn" id="mGoogle">Search Google</button>
+      <button class="btn primary" id="mSave">${s.noteId ? 'Save as answer' : 'Save word + meaning'}</button>
+    </div>`);
+  let meaning = '';
+  $('#mGoogle').onclick = () => window.open('https://www.google.com/search?q=' + encodeURIComponent((word || s.text.slice(0, 100)) + ' meaning'), '_blank');
+  if (!word) { $('#mAns').textContent = 'Dictionary works for single words. Use "Ask AI" for phrases or sentences.'; }
+  else {
+    try {
+      const r = await fetch('https://api.dictionaryapi.dev/api/v2/entries/en/' + encodeURIComponent(word.toLowerCase()));
+      if (!r.ok) throw new Error('not found');
+      const data = await r.json();
+      meaning = data[0].meanings.slice(0, 3).map(m =>
+        `(${m.partOfSpeech}) ${m.definitions[0].definition}${m.definitions[0].example ? '\n   e.g. ' + m.definitions[0].example : ''}`).join('\n\n');
+      $('#mAns').textContent = meaning;
+    } catch { $('#mAns').textContent = navigator.onLine ? 'Not in the dictionary — it may be a term or name. Try "Ask AI" or Google.' : 'You are offline.'; }
+  }
+  $('#mSave').onclick = async () => {
+    if (s.noteId) { const n = NOTES.find(x => x.id === s.noteId); n.answer = meaning || n.answer; await DB.put('notes', n); }
+    else await addNote({ kind: 'word', text: word || s.text, answer: meaning, page: s.page, context: s.context });
+    closeSheet(); toast('Saved'); if (!R) renderNotebook();
+  };
+}
+
+// AI: Gemini (if key set) answers inside the app. Otherwise open Claude with the question pre-filled.
+function buildPrompt({ question, selection, context, item, page }) {
+  return [
+    `I'm an MBA student studying "${item?.title || 'a document'}"${page ? ` (page ${page})` : ''}.`,
+    selection ? `Selected text: "${selection}"` : '',
+    context ? `Surrounding text for context:\n"""${context.slice(0, 2000)}"""` : '',
+    `Question: ${question}`,
+    `Answer clearly and concisely, with a simple example if it helps.`,
+  ].filter(Boolean).join('\n\n');
+}
+async function askAI(q) {
+  const prompt = buildPrompt(q);
+  if (!S.aiKey) {
+    await copyText(prompt);
+    const body = openSheet(`<h3>Ask AI</h3><p>No Gemini key set, so I've copied the question with context. Open Claude and it should be pre-filled (paste if not).</p>
+      <div class="actions"><button class="btn primary" id="toClaude">Open Claude</button><button class="btn" id="toSettings">Add free Gemini key</button></div>`);
+    $('#toClaude', body).onclick = () => window.open('https://claude.ai/new?q=' + encodeURIComponent(prompt), '_blank');
+    $('#toSettings', body).onclick = () => { closeSheet(); if (R) history.back(); switchScreen('settings'); };
+    return;
+  }
+  const body = openSheet(`<h3>AI answer</h3>${q.selection ? `<div class="quote">${esc(q.selection.slice(0, 300))}</div>` : ''}
+    <div class="answer" id="aiAns">Thinking…</div>
+    <div class="actions"><button class="btn" id="aiCopy">Copy</button><button class="btn primary" id="aiSave">${q.noteId ? 'Save as answer' : 'Save Q&A'}</button></div>`);
+  let answer = '';
+  try {
+    const model = (S.aiModel || 'gemini-2.5-flash').trim();
+    const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': S.aiKey },
+      body: JSON.stringify({ contents: [{ parts: [{ text: prompt }] }] }),
+    });
+    const data = await r.json();
+    if (!r.ok) throw new Error(data.error?.message || r.status);
+    answer = data.candidates?.[0]?.content?.parts?.map(p => p.text).join('') || '(empty answer)';
+    $('#aiAns', body).textContent = answer;
+  } catch (e) { $('#aiAns', body).textContent = 'AI error: ' + e.message + '\n\nCheck your key / model name in Settings, or your internet.'; }
+  $('#aiCopy', body).onclick = () => copyText(answer);
+  $('#aiSave', body).onclick = async () => {
+    if (q.noteId) { const n = NOTES.find(x => x.id === q.noteId); n.answer = answer; await DB.put('notes', n); }
+    else await addNote({ kind: 'question', text: q.question, quote: q.selection, answer, page: q.page, context: q.context });
+    closeSheet(); toast('Saved to Notebook'); if (!R) renderNotebook();
+  };
+}
+
+/* ---------------- 11. SETTINGS / STORAGE / BACKUP ---------------- */
+function setTheme(t) {
+  S.theme = t; saveSettings();
+  document.body.dataset.theme = t;
+  document.body.classList.toggle('pdf-invert', !!S.pdfInvert);
+  document.querySelector('meta[name=theme-color]').content = getComputedStyle(document.body).getPropertyValue('--surface').trim() || '#1f3a5f';
+  $('#themeSelect').value = t;
+}
+function initSettingsUI() {
+  $('#themeSelect').value = S.theme; $('#themeSelect').onchange = e => setTheme(e.target.value);
+  $('#pdfInvert').checked = S.pdfInvert; $('#pdfInvert').onchange = e => { S.pdfInvert = e.target.checked; saveSettings(); setTheme(S.theme); };
+  $('#aiKey').value = S.aiKey; $('#aiKey').onchange = e => { S.aiKey = e.target.value.trim(); saveSettings(); toast('Saved'); };
+  $('#aiModel').value = S.aiModel; $('#aiModel').onchange = e => { S.aiModel = e.target.value.trim(); saveSettings(); };
+  $('#cleanCat').value = S.cleanCat; $('#cleanCat').onchange = e => { S.cleanCat = e.target.value.trim(); saveSettings(); };
+  $('#cleanDays').value = S.cleanDays; $('#cleanDays').onchange = e => { S.cleanDays = e.target.value; saveSettings(); autoClean(); };
+  $('#persistBtn').onclick = () => requestPersist(true);
+  $('#exportBtn').onclick = exportBackup;
+  $('#importBtn').onclick = () => $('#importFile').click();
+  $('#importFile').onchange = importBackup;
+  $('#exportMdBtn').onclick = exportMarkdown;
+}
+
+async function updateStorage() {
+  if (!navigator.storage?.estimate) { $('#storageText').textContent = 'Storage info not available in this browser.'; return; }
+  const { usage = 0, quota = 0 } = await navigator.storage.estimate();
+  $('#storageBar').style.width = Math.min(100, (usage / quota) * 100) + '%';
+  $('#storageText').textContent = `Using ${fmtSize(usage)} of ~${fmtSize(quota)} the browser allows this app.`;
+  const p = await navigator.storage.persisted?.();
+  $('#persistText').textContent = p ? '✓ Protected: the phone won\'t auto-delete these files when space runs low.' : '⚠ Not protected yet: if the phone runs very low on space, the browser may clear this app\'s files.';
+  $('#persistBtn').classList.toggle('hidden', !!p);
+}
+async function requestPersist(manual) {
+  if (!navigator.storage?.persist) return;
+  const ok = await navigator.storage.persist();
+  if (manual) toast(ok ? 'Protected ✓' : 'Browser said no — install the app to home screen and try again');
+  updateStorage();
+}
+
+// Newspaper-style cleanup: drop old files from one category, keep metadata + notes.
+async function autoClean() {
+  const cat = (S.cleanCat || '').toLowerCase(), days = +S.cleanDays;
+  if (!cat || !days) return;
+  const cutoff = Date.now() - days * 864e5;
+  let n = 0;
+  for (const i of ITEMS) {
+    if ((i.category || '').toLowerCase() === cat && i.added < cutoff && !i.fileGone && i.type !== 'link') {
+      await DB.del('files', i.id); i.fileGone = true; await DB.put('items', i); n++;
+    }
+  }
+  if (n) { toast(`Auto-clean freed space from ${n} old file(s)`); renderLibrary(); updateStorage(); }
+}
+
+function download(name, text, type) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([text], { type })); a.download = name; a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+}
+async function exportBackup() {
+  const { aiKey, ...safeSettings } = S;   // never export the API key
+  download(`padhai-backup-${new Date().toISOString().slice(0, 10)}.json`,
+    JSON.stringify({ version: 1, exported: Date.now(), items: ITEMS, notes: NOTES, settings: safeSettings }, null, 1), 'application/json');
+}
+async function importBackup(e) {
+  const f = e.target.files[0]; if (!f) return;
+  try {
+    const data = JSON.parse(await f.text());
+    for (const i of data.items || []) {
+      const existing = ITEMS.find(x => x.id === i.id);
+      // keep the file status of what's on this phone; items new to this phone have no file yet
+      i.fileGone = existing ? existing.fileGone : (i.type !== 'link');
+      await DB.put('items', i);
+    }
+    for (const n of data.notes || []) await DB.put('notes', n);
+    toast('Backup imported (files themselves need re-uploading)'); await refresh();
+  } catch (err) { toast('Import failed: ' + err.message, 4000); }
+}
+function exportMarkdown() {
+  const byDoc = {};
+  NOTES.forEach(n => (byDoc[n.itemTitle || 'Other'] ||= []).push(n));
+  const md = Object.entries(byDoc).map(([t, ns]) => `## ${t}\n\n` + ns.map(n =>
+    `- **${n.kind}${n.page ? ' (p.' + n.page + ')' : ''}:** ${n.text}${n.answer ? `\n  - ${n.answer.replace(/\n/g, '\n    ')}` : ''}`).join('\n')).join('\n\n');
+  download('padhai-notebook.md', '# Padhai notebook\n\n' + md, 'text/markdown');
+}
+
+/* ---------------- NAV ---------------- */
+function switchScreen(name) {
+  $$('.screen').forEach(s => s.classList.toggle('active', s.id === 'screen-' + name));
+  $$('.bottomnav button').forEach(b => b.classList.toggle('active', b.dataset.screen === name));
+  $('#screenTitle').textContent = { library: 'Library', notebook: 'Notebook', settings: 'Settings' }[name];
+  $('#fab').classList.toggle('hidden', name !== 'library');
+  $('#searchToggle').classList.toggle('hidden', name !== 'library');
+  if (name === 'notebook') renderNotebook();
+  if (name === 'settings') updateStorage();
+}
+$$('.bottomnav button').forEach(b => b.onclick = () => switchScreen(b.dataset.screen));
+$('#searchToggle').onclick = () => { const s = $('#searchBox'); s.classList.toggle('hidden'); if (!s.classList.contains('hidden')) s.focus(); else { s.value = ''; query = ''; renderLibrary(); } };
+$('#searchBox').oninput = (e) => { query = e.target.value.toLowerCase().trim(); renderLibrary(); };
+$('#sortSelect').onchange = (e) => { S.sort = e.target.value; saveSettings(); renderLibrary(); };
+
+async function refresh() { await loadItems(); renderLibrary(); }
+
+/* ---------------- 12. BOOT ---------------- */
+(async function boot() {
+  setTheme(S.theme);
+  $('#sortSelect').value = S.sort;
+  initSettingsUI();
+  await DB.open();
+  await loadItems();
+  NOTES = await DB.all('notes');
+  renderLibrary();
+  autoClean();
+  if ('serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('sw.js');
+})();
