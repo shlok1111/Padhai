@@ -55,7 +55,7 @@ const DB = {
 const SETTINGS_KEY = 'padhai.settings';
 const S = Object.assign({
   theme: 'light', pdfInvert: true, sort: 'priority', zoom: 1, fontSize: 18,
-  aiKey: '', aiModel: 'gemini-2.5-flash', cleanCat: '', cleanDays: '',
+  aiKey: '', aiModel: 'gemini-2.5-flash', cleanCat: '', cleanDays: '', pickMode: true, pickTip: false,
 }, JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}'));
 const saveSettings = () => localStorage.setItem(SETTINGS_KEY, JSON.stringify(S));
 
@@ -175,7 +175,9 @@ function posLabel(i) {
 }
 
 /* ---------------- 5. ADD / EDIT ---------------- */
-$('#fab').onclick = () => {
+let currentScreen = 'library';
+$('#fab').onclick = () => currentScreen === 'notebook' ? addNoteSheet() : addLibrarySheet();
+function addLibrarySheet() {
   const body = openSheet(`
     <h3>Add to library</h3>
     <div class="seg"><button class="on" data-m="paste">Paste text</button><button data-m="file">Upload files</button><button data-m="link">Link</button></div>
@@ -230,7 +232,42 @@ $('#fab').onclick = () => {
     input.onchange = () => importFiles([...input.files], category, prio);
     input.click();
   };
-};
+}
+
+// Add a word / question / note straight from the Notebook, no document needed
+function addNoteSheet() {
+  const docs = ITEMS.slice().sort((a, b) => (b.lastOpened || 0) - (a.lastOpened || 0));
+  const body = openSheet(`
+    <h3>Add to Notebook</h3>
+    <div class="seg" id="nkKind"><button data-k="word" class="on">Word</button><button data-k="question">Question</button><button data-k="note">Note</button></div>
+    <label class="f" id="nkLabel">Word or phrase</label>
+    <input id="nkText" placeholder="e.g. disintermediation">
+    <label class="f">Meaning / answer (optional)</label>
+    <textarea id="nkAns" placeholder="Leave empty and use Meaning / Ask AI later"></textarea>
+    <label class="f">From which document? (optional)</label>
+    <select id="nkDoc"><option value="">— none —</option>${docs.map(d => `<option value="${d.id}">${esc(d.title)}</option>`).join('')}</select>
+    <div class="actions"><button class="btn" id="nkLook">Save + Meaning</button><button class="btn primary" id="nkSave">Save</button></div>`);
+  let kind = 'word';
+  $$('#nkKind button', body).forEach(b => b.onclick = () => {
+    kind = b.dataset.k; $$('#nkKind button').forEach(x => x.classList.toggle('on', x === b));
+    $('#nkLabel').textContent = { word: 'Word or phrase', question: 'Your question', note: 'Note' }[kind];
+    $('#nkLook').textContent = kind === 'word' ? 'Save + Meaning' : kind === 'question' ? 'Save + Ask AI' : '';
+    $('#nkLook').classList.toggle('hidden', kind === 'note');
+  });
+  setTimeout(() => $('#nkText').focus(), 50);
+  const save = async () => {
+    const text = $('#nkText').value.trim(); if (!text) { toast('Type something first'); return null; }
+    const d = ITEMS.find(i => i.id === $('#nkDoc').value);
+    return addNote({ kind, text, answer: $('#nkAns').value.trim(), itemId: d?.id || '', itemTitle: d?.title || '' });
+  };
+  $('#nkSave').onclick = async () => { if (await save()) { closeSheet(); renderNotebook(); toast('Saved'); } };
+  $('#nkLook').onclick = async () => {
+    const n = await save(); if (!n) return;
+    renderNotebook();
+    if (kind === 'word') showMeaning({ text: n.text, noteId: n.id });
+    else askAI({ question: n.text, item: ITEMS.find(i => i.id === n.itemId), noteId: n.id });
+  };
+}
 
 function newItem(o) {
   return Object.assign({ id: uid(), added: Date.now(), lastOpened: 0, progress: 0, maxPage: 0, totalPages: 0,
@@ -414,6 +451,7 @@ $('.reader-title').onclick = () => $('#readerDisplay').click();
 let lastSel = null;   // {text, page, context}
 function onSelection(doc, pageResolver, contextResolver) {
   const handler = () => {
+    if (S.pickMode) return;            // tap mode handles its own picking
     const sel = doc.getSelection();
     const text = sel ? sel.toString().trim() : '';
     if (text && text.length < 2000) {
@@ -428,8 +466,91 @@ function onSelection(doc, pageResolver, contextResolver) {
   doc.addEventListener('selectionchange', handler);
   R.cleanup.push(() => doc.removeEventListener('selectionchange', handler));
 }
-function showSelBar() { clearTimeout(onSelection._t); $('#selBar').classList.remove('hidden'); }
+function showSelBar() {
+  clearTimeout(onSelection._t);
+  const bar = $('#selBar');
+  bar.classList.toggle('top', !S.pickMode);
+  $('#selText').textContent = lastSel ? '“' + lastSel.text.slice(0, 60) + (lastSel.text.length > 60 ? '…' : '') + '”' : '';
+  $('#selHint').textContent = S.pickMode && pick && !pick.extended ? 'tap another word to select a phrase' : '';
+  bar.classList.remove('hidden');
+}
 function hideSelBar() { $('#selBar').classList.add('hidden'); }
+
+/* ----- Tap mode: tap a word to pick it; tap a second word to pick everything between.
+   The phone's own text selection is switched off in this mode, so Google's "Touch to Search"
+   panel and the Copy/Select all menu never pop up over the bar. ----- */
+let pick = null;   // {doc, win, anchor: Range, range: Range, extended}
+const isWordChar = (c) => /[\p{L}\p{N}'’\-]/u.test(c || '');
+function wordRangeAt(doc, x, y) {
+  const r = doc.caretRangeFromPoint?.(x, y);
+  const node = r?.startContainer;
+  if (!node || node.nodeType !== 3) return null;
+  const t = node.textContent; let i = r.startOffset;
+  if (!isWordChar(t[i])) { if (isWordChar(t[i - 1])) i--; else return null; }
+  let s = i, e = i;
+  while (s > 0 && isWordChar(t[s - 1])) s--;
+  while (e < t.length && isWordChar(t[e])) e++;
+  while (e > s && /[-'’]/.test(t[e - 1])) e--;
+  const wr = doc.createRange(); wr.setStart(node, s); wr.setEnd(node, e);
+  const b = wr.getBoundingClientRect();     // make sure the finger was actually on this word
+  if (x < b.left - 8 || x > b.right + 8 || y < b.top - 8 || y > b.bottom + 8) return null;
+  return wr;
+}
+function rangeText(range) {
+  // PDF text is split into many small pieces; join them with spaces so words don't glue together
+  const el = range.commonAncestorContainer.nodeType === 1 ? range.commonAncestorContainer : range.commonAncestorContainer.parentElement;
+  if (!el.closest('.textLayer') && !el.querySelector?.('.textLayer')) return range.toString().replace(/\s+/g, ' ').trim();
+  const doc = range.startContainer.ownerDocument, parts = [];
+  const w = doc.createTreeWalker(range.commonAncestorContainer.nodeType === 3 ? range.commonAncestorContainer.parentNode : range.commonAncestorContainer, NodeFilter.SHOW_TEXT);
+  for (let n = w.currentNode; n; n = w.nextNode()) {
+    if (n.nodeType !== 3 || !range.intersectsNode(n)) continue;
+    let t = n.textContent;
+    if (n === range.endContainer) t = t.slice(0, range.endOffset);
+    if (n === range.startContainer) t = t.slice(range.startOffset);
+    parts.push(t);
+  }
+  return parts.join(' ').replace(/\s+/g, ' ').trim();
+}
+function paintPick() {
+  const hl = pick?.win.CSS?.highlights;
+  if (hl && pick.win.Highlight) hl.set('padhai-pick', new pick.win.Highlight(pick.range));
+}
+function clearPick() {
+  if (pick?.win.CSS?.highlights) pick.win.CSS.highlights.delete('padhai-pick');
+  pick = null;
+}
+function enableTapPick(target, doc, win, pageResolver, contextResolver) {
+  const onTap = (e) => {
+    if (!S.pickMode || e.target.closest?.('a,button,input,select,textarea,summary,label,video')) return;
+    const wr = wordRangeAt(doc, e.clientX, e.clientY);
+    if (!wr) { clearPick(); hideSelBar(); return; }
+    if (pick && pick.doc === doc && !pick.extended) {
+      if (pick.anchor.compareBoundaryPoints(Range.START_TO_START, wr) === 0) { clearPick(); hideSelBar(); return; }  // same word again = unpick
+      const a = pick.anchor, range = doc.createRange();
+      if (a.compareBoundaryPoints(Range.START_TO_START, wr) < 0) { range.setStart(a.startContainer, a.startOffset); range.setEnd(wr.endContainer, wr.endOffset); }
+      else { range.setStart(wr.startContainer, wr.startOffset); range.setEnd(a.endContainer, a.endOffset); }
+      pick.range = range; pick.extended = true;
+    } else {
+      clearPick(); pick = { doc, win, anchor: wr, range: wr, extended: false };
+    }
+    paintPick();
+    const text = rangeText(pick.range).slice(0, 2000);
+    lastSel = { text, page: pageResolver(pick.range.startContainer), context: contextResolver ? contextResolver(pick.range.startContainer, text) : '' };
+    showSelBar();
+  };
+  target.addEventListener('click', onTap);
+  R.cleanup.push(() => { target.removeEventListener('click', onTap); clearPick(); });
+}
+function applyPickMode() {
+  document.body.classList.toggle('pick-mode', !!S.pickMode);
+  $('#readerPick').classList.toggle('on', !!S.pickMode);
+  R?.frameDoc?.documentElement.classList.toggle('padhai-pick', !!S.pickMode);
+  clearPick(); hideSelBar();
+}
+$('#readerPick').onclick = () => {
+  S.pickMode = !S.pickMode; saveSettings(); applyPickMode();
+  toast(S.pickMode ? 'Tap mode: tap a word to pick it, tap a second word for a phrase' : 'Normal mode: long-press to select text', 3000);
+};
 
 $$('#selBar button').forEach(b => {
   // pointerdown + preventDefault keeps the text selected while tapping
@@ -439,8 +560,9 @@ $$('#selBar button').forEach(b => {
 async function selAction(act) {
   if (!lastSel || !R) return;
   const s = lastSel;
+  if (act === 'clear') { clearPick(); hideSelBar(); window.getSelection()?.removeAllRanges(); return; }
   if (act === 'copy') return copyText(s.text);
-  if (act === 'word') { await addNote({ kind: 'word', text: s.text, page: s.page, context: s.context }); return toast('Saved to Notebook → Words'); }
+  if (act === 'word') { await addNote({ kind: 'word', text: s.text, page: s.page, context: s.context }); clearPick(); hideSelBar(); return toast('Saved to Notebook → Words'); }
   if (act === 'question') return askQuestionSheet(s);
   if (act === 'meaning') return showMeaning(s);
   if (act === 'ai') return askAI({ question: `Explain this in simple terms: "${s.text}"`, selection: s.text, context: s.context, page: s.page, item: R.item });
@@ -513,9 +635,10 @@ async function openPdf(blob) {
   const onResize = debounce(pdfRelayout, 250);
   window.addEventListener('resize', onResize); R.cleanup.push(() => window.removeEventListener('resize', onResize));
 
-  onSelection(document,
-    (node) => { const el = node?.nodeType === 1 ? node : node?.parentElement; return +(el?.closest('.pdf-page')?.dataset.page) || R.curPage; },
-    (node, text) => pageContext(+((node?.nodeType === 1 ? node : node?.parentElement)?.closest('.pdf-page')?.dataset.page) || R.curPage, text));
+  const pdfPageOf = (node) => { const el = node?.nodeType === 1 ? node : node?.parentElement; return +(el?.closest('.pdf-page')?.dataset.page) || R.curPage; };
+  onSelection(document, pdfPageOf, (node, text) => pageContext(pdfPageOf(node), text));
+  enableTapPick($('#readerBody'), document, window, pdfPageOf, (node, text) => pageContext(pdfPageOf(node), text));
+  if (!S.pickTip) { S.pickTip = true; saveSettings(); setTimeout(() => toast('Tip: tap any word to save it or see its meaning. Tap a 2nd word to pick a phrase.', 4500), 800); }
 
   // resume where you left off
   pdfGoTo(R.item.position?.page || 1, R.item.position?.offset || 0);
@@ -629,7 +752,12 @@ async function openTextLike(blob, type) {
     win.addEventListener('scroll', debounce(track, 120), { passive: true });
     const restore = () => { const s = scroller(); s.scrollTop = (R.item.position?.frac || 0) * (s.scrollHeight - win.innerHeight); };
     restore(); setTimeout(restore, 400); setTimeout(() => { restore(); track(); }, 1200);   // re-apply after fonts/images load
+    const st = doc.createElement('style');
+    st.textContent = '::highlight(padhai-pick){background-color:rgba(250,204,21,.55)} html.padhai-pick body{-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}';
+    doc.head.appendChild(st);
+    R.frameDoc = doc; applyPickMode();
     onSelection(doc, () => null, (node, text) => surround(doc.body.innerText, text));
+    enableTapPick(doc, doc, win, () => null, (node, text) => surround(doc.body.innerText, text));
     return;
   }
   // Markdown and plain text render directly in the app with our reading styles
@@ -648,6 +776,7 @@ async function openTextLike(blob, type) {
   body.scrollTop = (R.item.position?.frac || 0) * (body.scrollHeight - body.clientHeight);
   track();
   onSelection(document, () => null, (node, text) => surround(div.innerText, text));
+  enableTapPick(div, document, window, () => null, (node, text) => surround(div.innerText, text));
 }
 // % read = furthest point you've scrolled to, so scrolling back up doesn't reduce it
 function furthest(frac) { R.item.maxFrac = Math.max(R.item.maxFrac || 0, frac); return R.item.maxFrac > 0.985 ? 100 : R.item.maxFrac * 100; }
@@ -680,7 +809,7 @@ function noteCard(n, opts = {}) {
   return `<li class="note" data-id="${n.id}">
     <div class="kind">${n.kind}${n.answer ? '' : n.kind !== 'note' ? ' · unanswered' : ''}</div>
     ${n.quote ? `<div class="quote small">${esc(n.quote.slice(0, 200))}</div>` : ''}
-    <div class="text">${esc(n.text)}</div>
+    <div class="text" contenteditable="plaintext-only" spellcheck="false" data-edit="${n.id}">${esc(n.text)}</div>
     ${src && !opts.hideSrc ? `<div class="src" data-open="${n.itemId}" data-page="${n.page || ''}">${src}</div>` : ''}
     <textarea data-ans="${n.id}" placeholder="${n.kind === 'word' ? 'Meaning…' : n.kind === 'note' ? 'Note…' : 'Answer…'}">${esc(n.answer)}</textarea>
     <div class="actions">
@@ -695,6 +824,10 @@ function wireNotes(container) {
   $$('textarea[data-ans]', container).forEach(t => t.oninput = debounce(async () => {
     const n = NOTES.find(x => x.id === t.dataset.ans); n.answer = t.value; await DB.put('notes', n);
   }, 500));
+  $$('[data-edit]', container).forEach(el => el.onblur = async () => {
+    const n = NOTES.find(x => x.id === el.dataset.edit), t = el.innerText.trim();
+    if (n && t && t !== n.text) { n.text = t; await DB.put('notes', n); toast('Updated'); }
+  });
   $$('.note', container).forEach(li => {
     const n = NOTES.find(x => x.id === li.dataset.id);
     $$('[data-a]', li).forEach(b => b.onclick = async () => {
@@ -902,10 +1035,11 @@ function exportMarkdown() {
 
 /* ---------------- NAV ---------------- */
 function switchScreen(name) {
+  currentScreen = name;
   $$('.screen').forEach(s => s.classList.toggle('active', s.id === 'screen-' + name));
   $$('.bottomnav button').forEach(b => b.classList.toggle('active', b.dataset.screen === name));
   $('#screenTitle').textContent = { library: 'Library', notebook: 'Notebook', settings: 'Settings' }[name];
-  $('#fab').classList.toggle('hidden', name !== 'library');
+  $('#fab').classList.toggle('hidden', name === 'settings');
   $('#searchToggle').classList.toggle('hidden', name !== 'library');
   if (name === 'notebook') renderNotebook();
   if (name === 'settings') updateStorage();
@@ -920,6 +1054,7 @@ async function refresh() { await loadItems(); renderLibrary(); }
 /* ---------------- 12. BOOT ---------------- */
 (async function boot() {
   setTheme(S.theme);
+  applyPickMode();
   $('#sortSelect').value = S.sort;
   initSettingsUI();
   await DB.open();

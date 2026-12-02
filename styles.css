@@ -178,9 +178,21 @@ body[data-theme="dark"].pdf-invert .pdf-page { background: #1a1a1a; }
 /* selection bar */
 .selbar {
   position: fixed; left: 8px; right: 8px; bottom: calc(14px + var(--safe-b)); z-index: 30;
-  display: flex; gap: 4px; overflow-x: auto; padding: 6px; border-radius: 16px;
-  background: var(--ink); box-shadow: 0 8px 24px rgba(0,0,0,.3);
+  padding: 6px; border-radius: 16px; background: var(--ink); color: var(--bg); box-shadow: 0 8px 24px rgba(0,0,0,.3);
 }
+/* in normal (long-press) mode Chrome's own menus sit at the bottom, so the bar moves to the top */
+.selbar.top { top: 62px; bottom: auto; }
+.seltext { padding: 4px 8px 2px; font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.seltext #selText { font-weight: 600; }
+.seltext #selHint { margin-left: 6px; opacity: .7; color: inherit; }
+.selbtns { display: flex; gap: 4px; overflow-x: auto; }
+.pick-btn { border: 1px solid var(--line); background: transparent; border-radius: 999px; padding: 6px 10px; font-size: 13px; white-space: nowrap; }
+.pick-btn.on { background: var(--accent); color: var(--surface); border-color: var(--accent); }
+/* Tap mode: turn off the phone's own text selection (and with it Google's popup) inside the document */
+body.pick-mode #readerBody .textLayer, body.pick-mode #readerBody .prose { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+::highlight(padhai-pick) { background-color: rgba(250, 204, 21, .55); }
+.note .text[contenteditable] { outline: none; border-radius: 6px; }
+.note .text[contenteditable]:focus { background: var(--bg); box-shadow: 0 0 0 1px var(--line); }
 .selbar button { flex: 1 0 auto; border: 0; background: transparent; color: var(--bg); padding: 10px 10px; font-size: 14px; border-radius: 10px; white-space: nowrap; }
 .selbar button:active { background: rgba(255,255,255,.15); }
 

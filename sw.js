@@ -1,7 +1,7 @@
 // Service worker: caches the app itself so it opens instantly and works offline.
 // Your PDFs are NOT here — they live in IndexedDB.
 // When you change any app file, bump VERSION so phones fetch the new version.
-const VERSION = 'padhai-v2';
+const VERSION = 'padhai-v3';
 const SHELL = ['./', 'index.html', 'styles.css', 'app.js', 'manifest.webmanifest',
   'icon-192.png', 'icon-512.png', 'lib/pdf.min.js', 'lib/pdf.worker.min.js', 'lib/marked.min.js'];
 

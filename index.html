@@ -125,6 +125,7 @@
       <div id="readerTitle"></div>
       <div id="readerPos" class="muted small"></div>
     </div>
+    <button class="pick-btn" id="readerPick" aria-label="Tap-to-pick words">☝ Tap</button>
     <button class="icon-btn" id="readerDisplay" aria-label="Display">Aa</button>
     <button class="icon-btn" id="readerNotes" aria-label="Notes">✎<sup id="noteCount"></sup></button>
   </header>
@@ -133,11 +134,15 @@
 
   <!-- selection bar -->
   <div id="selBar" class="selbar hidden">
-    <button data-act="word">＋ Word</button>
-    <button data-act="question">＋ Question</button>
-    <button data-act="meaning">Meaning</button>
-    <button data-act="ai">Ask AI</button>
-    <button data-act="copy">Copy</button>
+    <div class="seltext"><span id="selText"></span><span id="selHint" class="muted"></span></div>
+    <div class="selbtns">
+      <button data-act="word">＋ Word</button>
+      <button data-act="question">＋ Question</button>
+      <button data-act="meaning">Meaning</button>
+      <button data-act="ai">Ask AI</button>
+      <button data-act="copy">Copy</button>
+      <button data-act="clear" aria-label="Clear">✕</button>
+    </div>
   </div>
 </div>
 
