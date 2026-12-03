@@ -47,7 +47,8 @@ const DB = {
   },
   all: (store) => DB.tx(store, 'readonly', s => s.getAll()),
   get: (store, id) => DB.tx(store, 'readonly', s => s.get(id)),
-  put: (store, obj) => DB.tx(store, 'readwrite', s => s.put(obj)),
+  // `fromSync` = this write came from the cloud, so don't mark it as a new local change
+  put: (store, obj, fromSync) => { if (!fromSync && (store === 'items' || store === 'notes')) obj.updatedAt = Date.now(); return DB.tx(store, 'readwrite', s => s.put(obj)); },
   del: (store, id) => DB.tx(store, 'readwrite', s => s.delete(id)),
 };
 
@@ -156,7 +157,7 @@ function renderLibrary() {
         <div class="t">${esc(i.title)}</div>
         <div class="m">
           <span class="prio prio-${i.priority}">${PRIO[i.priority]}</span>
-          <span>${esc(i.category || 'Uncategorised')}</span>
+          <span>${i.cloud ? '☁ ' : ''}${esc(i.category || 'Uncategorised')}</span>
           <span>${i.done ? '✓ Done' : i.progress + '%'}</span>
           ${!i.done && timeLeft(i) ? `<span>≈ ${fmtDur(timeLeft(i))} left</span>` : ''}
           ${i.fileGone ? '<span>file cleaned</span>' : ''}
@@ -347,6 +348,8 @@ async function editItem(id) {
     <label class="f">Progress: <b id="edPv">${i.progress}</b>%</label>
     <input type="range" id="edProg" min="0" max="100" value="${i.progress}">
     ${i.type === 'link' ? `<label class="f">URL</label><input id="edUrl" value="${esc(i.url)}">` : ''}
+    ${i.type !== 'link' ? `<label class="row" style="margin-top:8px">☁ Keep in cloud (read on any device) <input type="checkbox" id="edCloud" ${i.cloud ? 'checked' : ''}></label>
+    ${i.cloudError ? `<p class="small" style="color:#b91c1c">Cloud: ${esc(i.cloudError)}</p>` : ''}` : ''}
     <p class="muted small">${i.type.toUpperCase()} · ${fmtSize(i.size)} · added ${new Date(i.added).toLocaleDateString()}</p>
     <div class="actions">
       <button class="btn" id="edDone">${i.done ? 'Mark unfinished' : 'Mark done ✓'}</button>
@@ -363,8 +366,18 @@ async function editItem(id) {
     await DB.put('items', i); closeSheet(); refresh();
   };
   $('#edDone').onclick = async () => { i.done = !i.done; if (i.done) i.progress = 100; await DB.put('items', i); closeSheet(); refresh(); };
+  $('#edCloud') && ($('#edCloud').onchange = async (e) => {
+    const ok = await Sync.setCloud(i, e.target.checked);
+    if (!ok) { e.target.checked = !!i.cloud; return; }
+    toast(i.cloud ? 'Will upload on next sync (starting now)' : 'Removed from cloud — still on this phone', 3000); renderLibrary();
+  });
   $('#edDel').onclick = async () => {
-    if (!confirm(`Delete "${i.title}"? Its saved words/questions stay in the Notebook.`)) return;
+    if (i.cloud && window.Sync?.user) {
+      if (confirm(`Delete "${i.title}" EVERYWHERE (this phone + cloud + other devices)?`)) { Sync.tombstone('items', i.id); }
+      else if (confirm(`Remove only from THIS phone? It stays in the cloud and re-downloads when you open it.`)) {
+        await DB.del('files', i.id); i.fileGone = true; await DB.put('items', i, true); closeSheet(); refresh(); updateStorage(); return;
+      } else return;
+    } else if (!confirm(`Delete "${i.title}"? Its saved words/questions stay in the Notebook.`)) return;
     await DB.del('files', i.id); await DB.del('items', i.id); closeSheet(); refresh(); updateStorage();
   };
 }
@@ -386,6 +399,13 @@ async function openReader(id) {
   updateNoteCount();
   startSession();
   $('#reader').classList.remove('immersive');
+  // In the cloud but not on this phone yet (new device, or auto-cleaned) → download it first
+  if (item.cloud && window.Sync?.user && (item.fileGone || !(await DB.get('files', id)))) {
+    $('#readerBody').innerHTML = `<div class="link-view"><p>☁ Downloading from your cloud…</p><p class="muted small">${fmtSize(item.size)}</p></div>`;
+    await Sync.download(item);
+    if (!R || R.item !== item) return;
+    $('#readerBody').innerHTML = '';
+  }
   if (item.fileGone) { $('#readerBody').innerHTML = `<div class="link-view"><p>The file isn't on this phone any more (auto-cleaned, or restored from a backup).</p><p class="muted">Your notes and progress are kept in the Notebook. Add the file again to read it.</p></div>`; return; }
   const rec = await DB.get('files', id);
   if (!rec) { $('#readerBody').innerHTML = `<div class="link-view">File missing.</div>`; return; }
@@ -413,6 +433,7 @@ async function closeReader() {
   $('#reader').classList.add('hidden'); $('#readerBody').innerHTML = ''; hideSelBar();
   if (updateReady) return location.reload();
   refresh();
+  window.Sync?.soon();
 }
 $('#readerBack').onclick = () => history.back();
 // Android back button: first closes an open panel, then the reader.
@@ -432,7 +453,7 @@ function setPosition(pos, progress) {
 }
 async function saveProgress() { if (R) await DB.put('items', R.item); }
 const saveProgressDebounced = debounce(saveProgress, 1500);
-document.addEventListener('visibilitychange', () => { if (document.hidden) saveProgress(); });
+document.addEventListener('visibilitychange', () => { if (document.hidden) { saveProgress(); window.Sync?.soon(); } });
 
 // Display options (zoom for PDF, font size for text)
 $('#readerDisplay').onclick = () => {
@@ -925,7 +946,7 @@ function wireNotes(container) {
     $$('[data-a]', li).forEach(b => b.onclick = async () => {
       const a = b.dataset.a;
       if (a === 'copy') copyText(n.text + (n.answer ? '\n\n' + n.answer : ''));
-      if (a === 'del') { if (!confirm('Delete this?')) return; await DB.del('notes', n.id); NOTES = NOTES.filter(x => x !== n); li.remove(); updateNoteCount(); }
+      if (a === 'del') { if (!confirm('Delete this?')) return; await DB.del('notes', n.id); window.Sync?.tombstone('notes', n.id); NOTES = NOTES.filter(x => x !== n); li.remove(); updateNoteCount(); }
       if (a === 'meaning') showMeaning({ text: n.text, noteId: n.id });
       if (a === 'ai') askAI({ question: n.kind === 'word' ? `Explain "${n.text}" in simple terms with an example.` : n.text, selection: n.quote || '', context: n.context, page: n.page, item: ITEMS.find(i => i.id === n.itemId), noteId: n.id });
     });
@@ -1404,7 +1425,7 @@ function switchScreen(name) {
   $('#fab').classList.toggle('hidden', name === 'settings');
   $('#searchToggle').classList.toggle('hidden', name !== 'library');
   if (name === 'notebook') renderNotebook();
-  if (name === 'settings') updateStorage();
+  if (name === 'settings') { updateStorage(); window.Sync?.renderSettings(); }
 }
 $$('.bottomnav button').forEach(b => b.onclick = () => switchScreen(b.dataset.screen));
 $('#searchToggle').onclick = () => { const s = $('#searchBox'); s.classList.toggle('hidden'); if (!s.classList.contains('hidden')) s.focus(); else { s.value = ''; query = ''; renderLibrary(); } };
@@ -1424,6 +1445,7 @@ async function refresh() { await loadItems(); renderLibrary(); }
   NOTES = await DB.all('notes');
   renderLibrary();
   await processInbox();
+  window.Sync?.init().catch(e => console.warn('sync init', e));
   autoClean();
   if ('serviceWorker' in navigator && location.protocol !== 'file:') {
     // When I push an update, switch to it automatically (right away on the library, or when you close a book)
