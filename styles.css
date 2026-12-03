@@ -155,7 +155,7 @@ body[data-theme="dark"] .continue .bar div { background: #0d1117; }
 .pdf-pages { padding: 10px 0 120px; }
 .pdf-page { position: relative; margin: 0 auto 10px; background: #fff; box-shadow: var(--page-shadow); }
 .pdf-page canvas { display: block; width: 100%; height: 100%; }
-.pdf-page .pnum { position: absolute; bottom: -2px; right: 6px; font-size: 10px; color: #999; transform: translateY(100%); }
+
 body[data-theme="dark"].pdf-invert .pdf-page canvas { filter: invert(.88) hue-rotate(180deg); }
 body[data-theme="dark"].pdf-invert .pdf-page { background: #1a1a1a; }
 
@@ -257,3 +257,15 @@ body.pick-mode #readerBody .textLayer, body.pick-mode #readerBody .prose { -webk
 .flash .grow { flex: 1; }
 .revise-row .btn { flex: none; white-space: nowrap; }
 #readerPos { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+/* ===== v3: smoother reading ===== */
+html { touch-action: manipulation; }                        /* no double-tap zoom delay, no whole-app zoom */
+#readerBody.pdf-mode { touch-action: pan-x pan-y; }         /* browser scrolls; Padhai does the pinch */
+#readerBody .prose { touch-action: pan-x pan-y; }
+.pdf-pages { will-change: transform; }
+.pdf-page { contain: strict; }
+.pdf-page:not(.ready) { background: var(--surface); }
+.pdf-page .pload { position: absolute; inset: 0; display: grid; place-items: center; font-size: 28px; font-weight: 600; color: var(--line); }
+.pdf-page.ready .pload { display: none; }
+.pdf-page canvas { position: absolute; inset: 0; }
+body.pick-mode #readerBody .pdf-page, body.pick-mode #readerBody .prose { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }

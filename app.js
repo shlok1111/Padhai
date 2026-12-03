@@ -372,6 +372,7 @@ async function editItem(id) {
 /* ---------------- 6. READER (shared) ---------------- */
 // `R` holds state for whatever is currently open.
 let R = null;
+let updateReady = false;
 
 async function openReader(id) {
   const item = ITEMS.find(x => x.id === id); if (!item) return;
@@ -410,6 +411,7 @@ async function closeReader() {
   if (R.pdf) R.pdf.destroy();
   R = null;
   $('#reader').classList.add('hidden'); $('#readerBody').innerHTML = ''; hideSelBar();
+  if (updateReady) return location.reload();
   refresh();
 }
 $('#readerBack').onclick = () => history.back();
@@ -441,12 +443,15 @@ $('#readerDisplay').onclick = () => {
     <div class="seg"><button id="dMinus">A−</button><button id="dReset">Reset</button><button id="dPlus">A+</button></div>
     <label class="f">Theme</label>
     <div class="seg">${['light', 'sepia', 'dark'].map(t => `<button data-t="${t}" class="${S.theme === t ? 'on' : ''}">${t[0].toUpperCase() + t.slice(1)}</button>`).join('')}</div>
+    <label class="f">Picking words</label>
+    <div class="seg" id="dPick"><button data-p="1" class="${S.pickMode ? 'on' : ''}">Long-press (no Google popup)</button><button data-p="0" class="${S.pickMode ? '' : 'on'}">Phone's own</button></div>
     ${isPdf ? `<label class="f">Go to page</label><div class="seg"><input id="dPage" type="number" min="1" max="${R.item.totalPages}" placeholder="1–${R.item.totalPages}"><button id="dGo">Go</button></div>` : ''}
     <div class="actions"><button class="btn" id="dDone">${R?.item.done ? 'Mark unfinished' : 'Mark this done ✓'}</button></div>`);
   const step = (d) => {
     if (isPdf) { S.zoom = d === 0 ? 1 : Math.min(3, Math.max(0.6, +(S.zoom + d * 0.15).toFixed(2))); saveSettings(); pdfRelayout(); }
     else { S.fontSize = d === 0 ? 18 : Math.min(30, Math.max(13, S.fontSize + d)); saveSettings(); applyFontSize(); }
   };
+  $$('#dPick button', body).forEach(b => b.onclick = () => { S.pickMode = b.dataset.p === '1'; saveSettings(); applyPickMode(); $$('#dPick button').forEach(x => x.classList.toggle('on', x === b)); });
   $('#dMinus').onclick = () => step(-1); $('#dPlus').onclick = () => step(1); $('#dReset').onclick = () => step(0);
   $$('[data-t]', body).forEach(b => b.onclick = () => { setTheme(b.dataset.t); $$('[data-t]', body).forEach(x => x.classList.toggle('on', x === b)); });
   if (isPdf) $('#dGo').onclick = () => { const p = +$('#dPage').value; if (p) { pdfGoTo(p); closeSheet(); } };
@@ -478,7 +483,7 @@ function showSelBar() {
   const bar = $('#selBar');
   bar.classList.toggle('top', !S.pickMode);
   $('#selText').textContent = lastSel ? '“' + lastSel.text.slice(0, 60) + (lastSel.text.length > 60 ? '…' : '') + '”' : '';
-  $('#selHint').textContent = S.pickMode && pick && !pick.extended ? 'tap another word to select a phrase' : '';
+  $('#selHint').textContent = S.pickMode && pick && !pick.extended ? 'tap another word to make it a phrase' : '';
   bar.classList.remove('hidden');
 }
 function hideSelBar() { $('#selBar').classList.add('hidden'); }
@@ -526,45 +531,68 @@ function clearPick() {
   if (pick?.win.CSS?.highlights) pick.win.CSS.highlights.delete('padhai-pick');
   pick = null;
 }
+// Tap = show/hide the bars. Long-press a word = pick it (our own long-press, so the phone's
+// selection menu and Google's panel never appear). While a word is picked, tap another word = phrase.
 function enableTapPick(target, doc, win, pageResolver, contextResolver) {
-  const onTap = (e) => {
-    if (e.target.closest?.('a,button,input,select,textarea,summary,label,video')) return;
-    if (!S.pickMode) { if (!doc.getSelection()?.toString()) $('#reader').classList.remove('immersive'); return; }
-    const wr = wordRangeAt(doc, e.clientX, e.clientY);
-    if (!wr) { clearPick(); hideSelBar(); $('#reader').classList.remove('immersive'); return; }
-    if (pick && pick.doc === doc && !pick.extended) {
-      if (pick.anchor.compareBoundaryPoints(Range.START_TO_START, wr) === 0) { clearPick(); hideSelBar(); return; }  // same word again = unpick
-      const a = pick.anchor, range = doc.createRange();
-      if (a.compareBoundaryPoints(Range.START_TO_START, wr) < 0) { range.setStart(a.startContainer, a.startOffset); range.setEnd(wr.endContainer, wr.endOffset); }
-      else { range.setStart(wr.startContainer, wr.startOffset); range.setEnd(a.endContainer, a.endOffset); }
-      pick.range = range; pick.extended = true;
-    } else {
-      clearPick(); pick = { doc, win, anchor: wr, range: wr, extended: false };
-    }
+  const INTERACTIVE = 'a,button,input,select,textarea,summary,label,video,audio';
+  let lp = null, swallowClick = false;
+  const finishPick = () => {
     paintPick();
     const text = rangeText(pick.range).slice(0, 2000);
     lastSel = { text, page: pageResolver(pick.range.startContainer), context: contextResolver ? contextResolver(pick.range.startContainer, text) : '' };
     showSelBar();
   };
-  target.addEventListener('click', onTap);
-  R.cleanup.push(() => { target.removeEventListener('click', onTap); clearPick(); });
+  const pickAt = async (x, y) => {
+    let wr = wordRangeAt(doc, x, y);
+    if (!wr && R?.pdf) {    // page drawn but its text layer not built yet → build it, then try again
+      const el = doc.elementFromPoint(x, y)?.closest('.pdf-page');
+      if (el) { await ensureTextLayer(+el.dataset.page); wr = wordRangeAt(doc, x, y); }
+    }
+    if (!wr) return false;
+    clearPick(); pick = { doc, win, anchor: wr, range: wr, extended: false };
+    navigator.vibrate?.(12);
+    finishPick(); return true;
+  };
+  const down = (e) => {
+    if (!S.pickMode || !e.isPrimary || e.target.closest?.(INTERACTIVE)) { cancel(); return; }
+    const x = e.clientX, y = e.clientY;
+    lp = { x, y, t: setTimeout(() => { lp = null; swallowClick = true; pickAt(x, y); }, 450) };
+  };
+  const cancel = () => { if (lp) { clearTimeout(lp.t); lp = null; } };
+  const move = (e) => { if (lp && Math.hypot(e.clientX - lp.x, e.clientY - lp.y) > 10) cancel(); };
+  const click = (e) => {
+    if (swallowClick) { swallowClick = false; return; }
+    if (e.target.closest?.(INTERACTIVE)) return;
+    if (S.pickMode && pick && pick.doc === doc && !pick.extended) {      // extend to a phrase
+      const wr = wordRangeAt(doc, e.clientX, e.clientY);
+      if (wr && pick.anchor.compareBoundaryPoints(Range.START_TO_START, wr) !== 0) {
+        const a = pick.anchor, range = doc.createRange();
+        if (a.compareBoundaryPoints(Range.START_TO_START, wr) < 0) { range.setStart(a.startContainer, a.startOffset); range.setEnd(wr.endContainer, wr.endOffset); }
+        else { range.setStart(wr.startContainer, wr.startOffset); range.setEnd(a.endContainer, a.endOffset); }
+        pick.range = range; pick.extended = true; finishPick(); return;
+      }
+    }
+    if (pick) { clearPick(); hideSelBar(); return; }
+    if (doc.getSelection()?.toString()) return;
+    $('#reader').classList.toggle('immersive');                         // plain tap: show / hide bars
+  };
+  const ctx = (e) => { if (S.pickMode) e.preventDefault(); };
+  target.addEventListener('pointerdown', down, { passive: true });
+  target.addEventListener('pointermove', move, { passive: true });
+  ['pointerup', 'pointercancel', 'pointerleave'].forEach(ev => target.addEventListener(ev, cancel, { passive: true }));
+  target.addEventListener('click', click);
+  target.addEventListener('contextmenu', ctx);
+  R.cleanup.push(() => {
+    target.removeEventListener('pointerdown', down); target.removeEventListener('pointermove', move);
+    ['pointerup', 'pointercancel', 'pointerleave'].forEach(ev => target.removeEventListener(ev, cancel));
+    target.removeEventListener('click', click); target.removeEventListener('contextmenu', ctx); clearPick();
+  });
 }
 function applyPickMode() {
   document.body.classList.toggle('pick-mode', !!S.pickMode);
-  $('#readerPick').classList.toggle('on', !!S.pickMode);
   R?.frameDoc?.documentElement.classList.toggle('padhai-pick', !!S.pickMode);
   clearPick(); hideSelBar();
 }
-$('#readerPick').onclick = () => {
-  S.pickMode = !S.pickMode; saveSettings(); applyPickMode();
-  toast(S.pickMode ? 'Tap mode: tap a word to pick it, tap a second word for a phrase' : 'Normal mode: long-press to select text', 3000);
-};
-
-$$('#selBar button').forEach(b => {
-  // pointerdown + preventDefault keeps the text selected while tapping
-  b.addEventListener('pointerdown', e => e.preventDefault());
-  b.addEventListener('click', () => selAction(b.dataset.act));
-});
 async function selAction(act) {
   if (!lastSel || !R) return;
   const s = lastSel;
@@ -608,59 +636,63 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = 'lib/pdf.worker.min.js';
 async function openPdf(blob) {
   const data = new Uint8Array(await blob.arrayBuffer());
   const pdf = await pdfjsLib.getDocument({ data }).promise;
-  R.pdf = pdf; R.pageText = {}; R.rendered = new Map();
+  R.pdf = pdf; R.pageText = {};
+  R.visible = new Set();          // pages on or near the screen (reported by IntersectionObserver)
+  R.live = new Map();             // pages currently drawn: n -> {canvas, scale}
   R.item.totalPages = pdf.numPages;
   R.seen = new Set(R.item.seen || []);
   const first = await pdf.getPage(1);
   R.baseVp = first.getViewport({ scale: 1 });       // assume page 1's shape for all placeholders
   R.pageSizes = {};                                  // real sizes filled in as pages render
 
+  const body = $('#readerBody');
+  body.classList.add('pdf-mode');                    // CSS: browser handles 1-finger scroll only, we handle pinch
+  R.cleanup.push(() => body.classList.remove('pdf-mode'));
   const wrap = document.createElement('div'); wrap.className = 'pdf-pages';
   for (let n = 1; n <= pdf.numPages; n++) {
     const d = document.createElement('div'); d.className = 'pdf-page'; d.dataset.page = n;
-    d.innerHTML = `<span class="pnum">${n}</span>`;
+    d.innerHTML = `<span class="pload">${n}</span>`;
     wrap.appendChild(d);
   }
-  $('#readerBody').appendChild(wrap);
+  body.appendChild(wrap);
   R.wrap = wrap;
   sizePlaceholders();
 
   const io = new IntersectionObserver(entries => {
-    for (const e of entries) {
-      const n = +e.target.dataset.page;
-      if (e.isIntersecting) renderPage(n); else unrenderPage(n);
-    }
-  }, { root: $('#readerBody'), rootMargin: '1200px 0px' });
+    for (const e of entries) { const n = +e.target.dataset.page; e.isIntersecting ? R.visible.add(n) : R.visible.delete(n); }
+    schedule();
+  }, { root: body, rootMargin: '100% 0px' });       // one screen of look-ahead above and below
   $$('.pdf-page', wrap).forEach(p => io.observe(p));
   R.cleanup.push(() => io.disconnect());
 
   // track current page on scroll
-  const body = $('#readerBody');
-  const onScroll = () => { if (!R.ticking) { R.ticking = true; requestAnimationFrame(() => { R.ticking = false; trackPdfPage(); }); } };
+  const onScroll = () => { if (!R.ticking) { R.ticking = true; requestAnimationFrame(() => { R.ticking = false; if (R?.wrap) { trackPdfPage(); schedule(); } }); } };
   body.addEventListener('scroll', onScroll, { passive: true });
   R.cleanup.push(() => body.removeEventListener('scroll', onScroll));
 
   enablePinch(body);
   enableImmersive(body, body);
 
-  // re-fit when phone rotates
-  const onResize = debounce(pdfRelayout, 250);
+  // re-fit only when the WIDTH changes (rotation). Keyboard / toolbar height changes are ignored.
+  let lastW = body.clientWidth;
+  const onResize = debounce(() => { if (R?.wrap && Math.abs(body.clientWidth - lastW) > 20) { lastW = body.clientWidth; pdfRelayout(); } }, 250);
   window.addEventListener('resize', onResize); R.cleanup.push(() => window.removeEventListener('resize', onResize));
 
   const pdfPageOf = (node) => { const el = node?.nodeType === 1 ? node : node?.parentElement; return +(el?.closest('.pdf-page')?.dataset.page) || R.curPage; };
   onSelection(document, pdfPageOf, (node, text) => pageContext(pdfPageOf(node), text));
-  enableTapPick($('#readerBody'), document, window, pdfPageOf, (node, text) => pageContext(pdfPageOf(node), text));
-  if (!S.pickTip) { S.pickTip = true; saveSettings(); setTimeout(() => toast('Tip: tap any word to save it or see its meaning. Tap a 2nd word to pick a phrase.', 4500), 800); }
+  enableTapPick(body, document, window, pdfPageOf, (node, text) => pageContext(pdfPageOf(node), text));
+  if (!S.pickTip2) { S.pickTip2 = true; saveSettings(); setTimeout(() => toast('Tip: long-press a word to save it or see its meaning. Tap the page to show/hide the bars.', 5000), 800); }
 
   // resume where you left off
   pdfGoTo(R.item.position?.page || 1, R.item.position?.offset || 0);
   trackPdfPage();
+  schedule();
 }
 
 function pageScale(n) {
   const vp = R.pageSizes[n] || R.baseVp;
   const avail = Math.min($('#readerBody').clientWidth, 1100) - 8;
-  return (avail / vp.width) * S.zoom;
+  return +((avail / vp.width) * S.zoom).toFixed(4);
 }
 function sizePlaceholders() {
   $$('.pdf-page', R.wrap).forEach(d => {
@@ -668,49 +700,88 @@ function sizePlaceholders() {
     d.style.width = Math.floor(vp.width * s) + 'px'; d.style.height = Math.floor(vp.height * s) + 'px';
   });
 }
+// Zoom / rotation: resize the boxes but KEEP the old drawings (stretched, slightly blurry) until the
+// sharp version is ready — so you never stare at a white page.
 function pdfRelayout() {
   if (!R?.pdf) return;
   const keep = R.curPage || 1, off = R.item.position?.offset || 0;
-  for (const n of [...R.rendered.keys()]) unrenderPage(n);
+  $$('.textLayer', R.wrap).forEach(t => t.remove());     // text positions depend on scale; rebuilt on redraw
   sizePlaceholders(); pdfGoTo(keep, off);
+  schedule();
 }
 
-async function renderPage(n) {
-  if (R.rendered.has(n)) return;
-  R.rendered.set(n, 'loading');
+/* Render queue: ONE page at a time, nearest to where you are first, at most ~6 pages kept in memory.
+   This is what keeps a 600-page book smooth on a phone. */
+const MAX_LIVE = 6;
+function schedule() {
+  if (!R?.pdf || R.pumping) return;
+  R.pumping = true;
   const pdf = R.pdf;
-  const page = await pdf.getPage(n);
-  if (!R || R.pdf !== pdf || R.rendered.get(n) !== 'loading') return;
-  const base = page.getViewport({ scale: 1 });
-  if (!R.pageSizes[n] && (Math.abs(base.width - R.baseVp.width) > 1 || Math.abs(base.height - R.baseVp.height) > 1)) {
-    R.pageSizes[n] = base; sizePlaceholders();
+  pump(pdf).catch(e => console.warn('render', e)).finally(() => { if (R?.pdf === pdf) { R.pumping = false; if (R.again) { R.again = false; schedule(); } } });
+}
+async function pump(pdf) {
+  while (R?.pdf === pdf) {
+    const cur = R.curPage || 1;
+    const dist = (n) => Math.abs(n - cur);
+    // forget far-away pages to save memory
+    const keep = Math.max(MAX_LIVE, R.visible.size + 1);
+    if (R.live.size > keep) {
+      [...R.live.keys()].filter(n => !R.visible.has(n)).sort((a, b) => dist(b) - dist(a))
+        .slice(0, R.live.size - keep).forEach(evictPage);
+    }
+    const next = [...R.visible].sort((a, b) => dist(a) - dist(b)).find(n => R.live.get(n)?.scale !== pageScale(n));
+    if (!next) return;
+    await drawPage(pdf, next);
   }
-  const scale = pageScale(n), vp = page.getViewport({ scale });
-  const dpr = Math.min(window.devicePixelRatio || 1, 2.5);       // sharp text without huge memory use
+}
+function evictPage(n) {
+  const l = R.live.get(n); if (!l) return;
+  l.canvas.width = 0; l.canvas.height = 0; l.canvas.remove();
+  R.live.delete(n);
   const holder = R.wrap.querySelector(`[data-page="${n}"]`);
+  holder?.querySelector('.textLayer')?.remove(); holder?.classList.remove('ready');
+}
+async function drawPage(pdf, n) {
+  const page = await pdf.getPage(n);
+  if (R?.pdf !== pdf) return;
+  const base = page.getViewport({ scale: 1 });
+  if (!R.pageSizes[n] && (Math.abs(base.width - R.baseVp.width) > 1 || Math.abs(base.height - R.baseVp.height) > 1)) { R.pageSizes[n] = base; sizePlaceholders(); }
+  const scale = pageScale(n), vp = page.getViewport({ scale });
+  // sharpness: up to 2× pixels, but never more than ~5 megapixels per page (Chrome drops big canvases → white pages)
+  let q = Math.min(window.devicePixelRatio || 1, 2);
+  if (vp.width * vp.height * q * q > 5e6) q = Math.sqrt(5e6 / (vp.width * vp.height));
   const canvas = document.createElement('canvas');
-  canvas.width = Math.floor(vp.width * dpr); canvas.height = Math.floor(vp.height * dpr);
-  const task = page.render({ canvasContext: canvas.getContext('2d'), viewport: vp, transform: dpr !== 1 ? [dpr, 0, 0, dpr, 0, 0] : null });
-  R.rendered.set(n, { task, canvas });
-  try { await task.promise; } catch { return; }
-  if (!R || R.rendered.get(n)?.canvas !== canvas) return;
-  holder.querySelectorAll('canvas,.textLayer').forEach(x => x.remove());
-  holder.prepend(canvas);
-  // invisible text layer on top of the image so you can select/copy words
+  canvas.width = Math.floor(vp.width * q); canvas.height = Math.floor(vp.height * q);
+  try {
+    await page.render({ canvasContext: canvas.getContext('2d', { alpha: false }), viewport: vp, transform: q !== 1 ? [q, 0, 0, q, 0, 0] : null }).promise;
+  } catch { canvas.width = 0; return; }
+  if (R?.pdf !== pdf) { canvas.width = 0; return; }
+  const holder = R.wrap.querySelector(`[data-page="${n}"]`);
+  const old = R.live.get(n);
+  if (old) { old.canvas.remove(); old.canvas.width = 0; }
+  holder.querySelector('.textLayer')?.remove();
+  holder.prepend(canvas); holder.classList.add('ready');
+  const entry = { canvas, scale }; R.live.set(n, entry);
+  // invisible text layer (lets you pick words) — built after a pause so scrolling stays smooth
+  await new Promise(r => setTimeout(r, 30));
+  if (R?.pdf !== pdf || R.live.get(n) !== entry || Math.abs(n - (R.curPage || 1)) > 2) return;
   const tc = await page.getTextContent();
+  if (R?.pdf !== pdf || R.live.get(n) !== entry) return;
   R.pageText[n] = tc.items.map(i => i.str).join(' ').replace(/\s+/g, ' ');
   const tl = document.createElement('div'); tl.className = 'textLayer';
   tl.style.setProperty('--scale-factor', vp.scale);
   holder.appendChild(tl);
-  pdfjsLib.renderTextLayer({ textContentSource: tc, container: tl, viewport: vp });
+  await pdfjsLib.renderTextLayer({ textContentSource: tc, container: tl, viewport: vp }).promise.catch(() => {});
 }
-function unrenderPage(n) {
-  const r = R?.rendered.get(n); if (!r) return;
-  if (r.task) r.task.cancel();
-  if (r.canvas) { r.canvas.width = 0; r.canvas.height = 0; }
-  R.rendered.delete(n);
-  const holder = R.wrap.querySelector(`[data-page="${n}"]`);
-  holder?.querySelectorAll('canvas,.textLayer').forEach(x => x.remove());
+// Text layer for a page that's drawn but doesn't have one yet (e.g. you long-pressed further down)
+async function ensureTextLayer(n) {
+  const l = R?.live.get(n), holder = R?.wrap?.querySelector(`[data-page="${n}"]`);
+  if (!l || !holder || holder.querySelector('.textLayer')) return;
+  const page = await R.pdf.getPage(n), vp = page.getViewport({ scale: l.scale }), tc = await page.getTextContent();
+  R.pageText[n] = tc.items.map(i => i.str).join(' ').replace(/\s+/g, ' ');
+  const tl = document.createElement('div'); tl.className = 'textLayer'; tl.style.setProperty('--scale-factor', vp.scale);
+  holder.appendChild(tl);
+  await pdfjsLib.renderTextLayer({ textContentSource: tc, container: tl, viewport: vp }).promise.catch(() => {});
 }
 
 function trackPdfPage() {
@@ -793,6 +864,7 @@ async function openTextLike(blob, type) {
   body.addEventListener('scroll', onScroll, { passive: true });
   R.cleanup.push(() => body.removeEventListener('scroll', onScroll));
   enableImmersive(body, body);
+  enablePinch(body);
   body.scrollTop = (R.item.position?.frac || 0) * (body.scrollHeight - body.clientHeight);
   track();
   onSelection(document, () => null, (node, text) => surround(div.innerText, text));
@@ -1121,31 +1193,36 @@ function enableImmersive(scrollEventTarget, scrollEl) {
 function enablePinch(body) {
   let p = null;
   const dist = (t) => Math.hypot(t[0].clientX - t[1].clientX, t[0].clientY - t[1].clientY);
+  const target = () => R?.wrap || $('#readerBody .prose');
   const start = (e) => {
-    if (e.touches.length !== 2) return;
+    if (e.touches.length !== 2 || !target()) return;
     const r = body.getBoundingClientRect();
     p = { d0: dist(e.touches), ratio: 1, mx: (e.touches[0].clientX + e.touches[1].clientX) / 2 - r.left, my: (e.touches[0].clientY + e.touches[1].clientY) / 2 - r.top };
-    R.wrap.style.transformOrigin = `${p.mx + body.scrollLeft}px ${p.my + body.scrollTop}px`;
+    target().style.transformOrigin = `${p.mx + body.scrollLeft}px ${p.my + body.scrollTop}px`;
   };
   const move = (e) => {
     if (!p || e.touches.length !== 2) return;
-    e.preventDefault();                                   // stop the browser zooming the whole app
-    p.ratio = Math.min(4 / S.zoom, Math.max(0.6 / S.zoom, dist(e.touches) / p.d0));
-    R.wrap.style.transform = `scale(${p.ratio})`;
+    const min = R?.wrap ? 0.6 / S.zoom : 13 / S.fontSize, max = R?.wrap ? 4 / S.zoom : 30 / S.fontSize;
+    p.ratio = Math.min(max, Math.max(min, dist(e.touches) / p.d0));
+    target().style.transform = `scale(${p.ratio})`;
   };
   const end = (e) => {
     if (!p || e.touches.length >= 2) return;
     const { ratio, mx } = p; p = null;
-    R.wrap.style.transform = '';
+    const t = target(); if (t) t.style.transform = '';
     if (Math.abs(ratio - 1) < 0.04) return;
-    const left = body.scrollLeft;
-    S.zoom = +(S.zoom * ratio).toFixed(2); saveSettings();
-    pdfRelayout();
-    body.scrollLeft = Math.max(0, (left + mx) * ratio - mx);   // keep the spot under your fingers in place
+    if (R?.wrap) {
+      const left = body.scrollLeft;
+      S.zoom = +(S.zoom * ratio).toFixed(2); saveSettings();
+      pdfRelayout();
+      body.scrollLeft = Math.max(0, (left + mx) * ratio - mx);    // keep the spot under your fingers in place
+    } else {
+      S.fontSize = Math.round(S.fontSize * ratio); saveSettings(); applyFontSize();
+    }
   };
   body.addEventListener('touchstart', start, { passive: true });
-  body.addEventListener('touchmove', move, { passive: false });
-  body.addEventListener('touchend', end); body.addEventListener('touchcancel', end);
+  body.addEventListener('touchmove', move, { passive: true });
+  body.addEventListener('touchend', end, { passive: true }); body.addEventListener('touchcancel', end, { passive: true });
   R.cleanup.push(() => { body.removeEventListener('touchstart', start); body.removeEventListener('touchmove', move); body.removeEventListener('touchend', end); body.removeEventListener('touchcancel', end); });
 }
 
@@ -1348,5 +1425,10 @@ async function refresh() { await loadItems(); renderLibrary(); }
   renderLibrary();
   await processInbox();
   autoClean();
-  if ('serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('sw.js');
+  if ('serviceWorker' in navigator && location.protocol !== 'file:') {
+    // When I push an update, switch to it automatically (right away on the library, or when you close a book)
+    const hadController = !!navigator.serviceWorker.controller;
+    navigator.serviceWorker.addEventListener('controllerchange', () => { if (!hadController) return; if (R) updateReady = true; else location.reload(); });
+    navigator.serviceWorker.register('sw.js').then(r => r.update()).catch(() => {});
+  }
 })();
