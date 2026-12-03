@@ -55,7 +55,7 @@ const DB = {
 const SETTINGS_KEY = 'padhai.settings';
 const S = Object.assign({
   theme: 'light', pdfInvert: true, sort: 'priority', zoom: 1, fontSize: 18,
-  aiKey: '', aiModel: 'gemini-2.5-flash', cleanCat: '', cleanDays: '', pickMode: true, pickTip: false,
+  aiKey: '', aiModel: 'gemini-2.5-flash', cleanCat: '', cleanDays: '', pickMode: true, pickTip: false, goalMin: 30,
 }, JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}'));
 const saveSettings = () => localStorage.setItem(SETTINGS_KEY, JSON.stringify(S));
 
@@ -72,6 +72,7 @@ const ago = (t) => {
   if (d < 86400) return Math.floor(d / 3600) + 'h ago'; return Math.floor(d / 86400) + 'd ago';
 };
 const PRIO = { 1: 'High', 2: 'Medium', 3: 'Low' };
+const fmtDur = (sec) => sec < 60 ? '<1 min' : sec < 3600 ? Math.round(sec / 60) + ' min' : Math.floor(sec / 3600) + 'h ' + Math.round((sec % 3600) / 60) + 'm';
 const debounce = (fn, ms) => { let t; return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); }; };
 
 function toast(msg, ms = 2200) {
@@ -129,6 +130,7 @@ function renderLibrary() {
     `<button class="chip ${c === activeCat ? 'active' : ''}" data-c="${esc(c)}">${esc(c)}</button>`).join('');
   $$('#categoryChips .chip').forEach(b => b.onclick = () => { activeCat = b.dataset.c; renderLibrary(); });
 
+  renderToday();
   // Continue card = most recently opened unfinished item
   const last = ITEMS.filter(i => i.lastOpened && !i.done).sort((a, b) => b.lastOpened - a.lastOpened)[0];
   $('#continueCard').innerHTML = last && !query ? `
@@ -136,7 +138,7 @@ function renderLibrary() {
       <div class="label">Continue reading</div>
       <div class="title">${esc(last.title)}</div>
       <div class="bar"><div style="width:${last.progress}%"></div></div>
-      <div class="meta">${last.progress}% · ${posLabel(last)} · ${ago(last.lastOpened)}</div>
+      <div class="meta">${last.progress}% · ${posLabel(last)}${timeLeft(last) ? ' · ≈ ' + fmtDur(timeLeft(last)) + ' left' : ''}</div>
     </div>` : '';
   if (last) $('#continueCard .continue')?.addEventListener('click', () => openReader(last.id));
 
@@ -156,6 +158,7 @@ function renderLibrary() {
           <span class="prio prio-${i.priority}">${PRIO[i.priority]}</span>
           <span>${esc(i.category || 'Uncategorised')}</span>
           <span>${i.done ? '✓ Done' : i.progress + '%'}</span>
+          ${!i.done && timeLeft(i) ? `<span>≈ ${fmtDur(timeLeft(i))} left</span>` : ''}
           ${i.fileGone ? '<span>file cleaned</span>' : ''}
         </div>
         <div class="pbar"><div style="width:${i.done ? 100 : i.progress}%"></div></div>
@@ -201,6 +204,7 @@ function addLibrarySheet() {
     <label class="f">Priority</label>
     <div class="seg" id="addPrio"><button data-p="1">High</button><button data-p="2" class="on">Medium</button><button data-p="3">Low</button></div>
     <div class="actions"><button class="btn primary" id="addGo">Choose files</button></div>`);
+  catChips('#addCat');
   let mode = 'paste', prio = 2;
   $('#addGo').textContent = 'Save';
   $('#psClip').onclick = async () => {
@@ -349,6 +353,7 @@ async function editItem(id) {
       <button class="btn danger" id="edDel">Delete</button>
       <button class="btn primary" id="edSave">Save</button>
     </div>`);
+  catChips('#edCat');
   let prio = i.priority;
   $$('#edPrio button', body).forEach(b => b.onclick = () => { prio = +b.dataset.p; $$('#edPrio button').forEach(x => x.classList.toggle('on', x === b)); });
   $('#edProg').oninput = (e) => $('#edPv').textContent = e.target.value;
@@ -378,6 +383,8 @@ async function openReader(id) {
   $('#reader').classList.remove('hidden');
   history.pushState({ reader: id }, '');           // so Android back button closes the reader
   updateNoteCount();
+  startSession();
+  $('#reader').classList.remove('immersive');
   if (item.fileGone) { $('#readerBody').innerHTML = `<div class="link-view"><p>The file isn't on this phone any more (auto-cleaned, or restored from a backup).</p><p class="muted">Your notes and progress are kept in the Notebook. Add the file again to read it.</p></div>`; return; }
   const rec = await DB.get('files', id);
   if (!rec) { $('#readerBody').innerHTML = `<div class="link-view">File missing.</div>`; return; }
@@ -418,7 +425,7 @@ function setPosition(pos, progress) {
   i.position = Object.assign(i.position || {}, pos);
   i.progress = Math.max(i.done ? 100 : 0, Math.min(100, Math.round(progress)));
   $('#readerProgress').style.width = i.progress + '%';
-  $('#readerPos').textContent = i.type === 'pdf' ? `Page ${pos.page} / ${i.totalPages} · ${i.progress}% read` : `${i.progress}%`;
+  $('#readerPos').textContent = i.type === 'pdf' ? `p. ${pos.page}/${i.totalPages} · ${i.progress}% read` : `${i.progress}% read`;
   saveProgressDebounced();
 }
 async function saveProgress() { if (R) await DB.put('items', R.item); }
@@ -521,9 +528,10 @@ function clearPick() {
 }
 function enableTapPick(target, doc, win, pageResolver, contextResolver) {
   const onTap = (e) => {
-    if (!S.pickMode || e.target.closest?.('a,button,input,select,textarea,summary,label,video')) return;
+    if (e.target.closest?.('a,button,input,select,textarea,summary,label,video')) return;
+    if (!S.pickMode) { if (!doc.getSelection()?.toString()) $('#reader').classList.remove('immersive'); return; }
     const wr = wordRangeAt(doc, e.clientX, e.clientY);
-    if (!wr) { clearPick(); hideSelBar(); return; }
+    if (!wr) { clearPick(); hideSelBar(); $('#reader').classList.remove('immersive'); return; }
     if (pick && pick.doc === doc && !pick.extended) {
       if (pick.anchor.compareBoundaryPoints(Range.START_TO_START, wr) === 0) { clearPick(); hideSelBar(); return; }  // same word again = unpick
       const a = pick.anchor, range = doc.createRange();
@@ -602,6 +610,7 @@ async function openPdf(blob) {
   const pdf = await pdfjsLib.getDocument({ data }).promise;
   R.pdf = pdf; R.pageText = {}; R.rendered = new Map();
   R.item.totalPages = pdf.numPages;
+  R.seen = new Set(R.item.seen || []);
   const first = await pdf.getPage(1);
   R.baseVp = first.getViewport({ scale: 1 });       // assume page 1's shape for all placeholders
   R.pageSizes = {};                                  // real sizes filled in as pages render
@@ -631,6 +640,9 @@ async function openPdf(blob) {
   body.addEventListener('scroll', onScroll, { passive: true });
   R.cleanup.push(() => body.removeEventListener('scroll', onScroll));
 
+  enablePinch(body);
+  enableImmersive(body, body);
+
   // re-fit when phone rotates
   const onResize = debounce(pdfRelayout, 250);
   window.addEventListener('resize', onResize); R.cleanup.push(() => window.removeEventListener('resize', onResize));
@@ -658,9 +670,9 @@ function sizePlaceholders() {
 }
 function pdfRelayout() {
   if (!R?.pdf) return;
-  const keep = R.curPage || 1;
+  const keep = R.curPage || 1, off = R.item.position?.offset || 0;
   for (const n of [...R.rendered.keys()]) unrenderPage(n);
-  sizePlaceholders(); pdfGoTo(keep);
+  sizePlaceholders(); pdfGoTo(keep, off);
 }
 
 async function renderPage(n) {
@@ -709,15 +721,20 @@ function trackPdfPage() {
   while (lo < hi) { const m = (lo + hi + 1) >> 1; if (pages[m].offsetTop <= mid) lo = m; else hi = m - 1; }
   const n = lo + 1, el = pages[lo];
   const offset = (body.scrollTop - el.offsetTop) / el.offsetHeight;   // where inside the page you are
-  R.curPage = n;
   const i = R.item;
+  if (n !== R.curPage) {
+    // a page counts as "read" once you've stayed on it for 3 seconds (skimming/jumping past doesn't count)
+    clearTimeout(R.seenT);
+    R.seenT = setTimeout(() => { if (R?.curPage === n && !R.seen.has(n)) { R.seen.add(n); i.seen = [...R.seen]; trackPdfPage(); } }, 3000);
+  }
+  R.curPage = n;
   i.maxPage = Math.max(i.maxPage || 0, n);
-  // "% read" = furthest page reached (bottom of book counts as 100)
-  const atEnd = body.scrollTop + body.clientHeight >= body.scrollHeight - 140;
-  const prog = atEnd ? 100 : (i.maxPage / i.totalPages) * 100;
-  setPosition({ page: n, offset: +offset.toFixed(3) }, i.totalPages === 1 ? (atEnd ? 100 : 50) : Math.min(prog, atEnd ? 100 : 99));
+  // "% read" = share of pages you actually read
+  const prog = i.totalPages ? (R.seen.size / i.totalPages) * 100 : 0;
+  setPosition({ page: n, offset: +offset.toFixed(3) }, R.seen.size >= i.totalPages ? 100 : Math.min(99, prog));
 }
 function pdfGoTo(n, offset = 0) {
+  R.jumpAt = Date.now();                 // a jump shouldn't hide the top bar
   n = Math.max(1, Math.min(n, R.item.totalPages));
   const el = R.wrap.querySelector(`[data-page="${n}"]`);
   $('#readerBody').scrollTop = el.offsetTop + Math.max(0, offset) * el.offsetHeight;
@@ -756,6 +773,8 @@ async function openTextLike(blob, type) {
     st.textContent = '::highlight(padhai-pick){background-color:rgba(250,204,21,.55)} html.padhai-pick body{-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}';
     doc.head.appendChild(st);
     R.frameDoc = doc; applyPickMode();
+    enableImmersive(win, scroller());
+    ['scroll', 'click', 'touchstart'].forEach(ev => doc.addEventListener(ev, markActive, { passive: true }));
     onSelection(doc, () => null, (node, text) => surround(doc.body.innerText, text));
     enableTapPick(doc, doc, win, () => null, (node, text) => surround(doc.body.innerText, text));
     return;
@@ -773,6 +792,7 @@ async function openTextLike(blob, type) {
   const onScroll = debounce(track, 120);
   body.addEventListener('scroll', onScroll, { passive: true });
   R.cleanup.push(() => body.removeEventListener('scroll', onScroll));
+  enableImmersive(body, body);
   body.scrollTop = (R.item.position?.frac || 0) * (body.scrollHeight - body.clientHeight);
   track();
   onSelection(document, () => null, (node, text) => surround(div.innerText, text));
@@ -847,6 +867,9 @@ function wireNotes(container) {
 }
 
 function renderNotebook() {
+  const due = dueCards();
+  $('#reviseInfo').textContent = due.length ? `${due.length} card${due.length > 1 ? 's' : ''} due · words & questions with an answer` : 'Nothing due. Cards = saved words/questions that have a meaning or answer.';
+  $('#reviseBtn').disabled = !due.length;
   let list = NOTES.slice().sort((a, b) => b.created - a.created);
   if (noteFilter === 'open') list = list.filter(n => n.kind !== 'note' && !n.answer);
   else if (noteFilter !== 'all') list = list.filter(n => n.kind === noteFilter);
@@ -959,6 +982,7 @@ function setTheme(t) {
 }
 function initSettingsUI() {
   $('#themeSelect').value = S.theme; $('#themeSelect').onchange = e => setTheme(e.target.value);
+  $('#goalMin').value = S.goalMin; $('#goalMin').onchange = e => { S.goalMin = Math.max(5, +e.target.value || 30); saveSettings(); renderToday(); };
   $('#pdfInvert').checked = S.pdfInvert; $('#pdfInvert').onchange = e => { S.pdfInvert = e.target.checked; saveSettings(); setTheme(S.theme); };
   $('#aiKey').value = S.aiKey; $('#aiKey').onchange = e => { S.aiKey = e.target.value.trim(); saveSettings(); toast('Saved'); };
   $('#aiModel').value = S.aiModel; $('#aiModel').onchange = e => { S.aiModel = e.target.value.trim(); saveSettings(); };
@@ -1031,6 +1055,267 @@ function exportMarkdown() {
   const md = Object.entries(byDoc).map(([t, ns]) => `## ${t}\n\n` + ns.map(n =>
     `- **${n.kind}${n.page ? ' (p.' + n.page + ')' : ''}:** ${n.text}${n.answer ? `\n  - ${n.answer.replace(/\n/g, '\n    ')}` : ''}`).join('\n')).join('\n\n');
   download('padhai-notebook.md', '# Padhai notebook\n\n' + md, 'text/markdown');
+}
+
+/* ---------------- 13. STUDY TIME, TODAY, TIME LEFT ---------------- */
+// Time counts only while the reader is open, the app is on screen, and you touched/scrolled in the last 90 s.
+const STATS_KEY = 'padhai.stats';
+const STATS = JSON.parse(localStorage.getItem(STATS_KEY) || '{"days":{}}');
+const dayKey = (d = new Date()) => d.toLocaleDateString('en-CA');      // YYYY-MM-DD in local time
+function markActive() { if (R) R.lastActive = Date.now(); }
+function startSession() {
+  R.lastActive = Date.now();
+  const evs = ['scroll', 'click', 'touchstart', 'keydown'];
+  const body = $('#readerBody');
+  evs.forEach(ev => body.addEventListener(ev, markActive, { passive: true, capture: true }));
+  const iv = setInterval(() => {
+    if (!R || document.hidden || Date.now() - R.lastActive > 90000) return;
+    R.item.timeSpent = (R.item.timeSpent || 0) + 15;
+    const k = dayKey(); STATS.days[k] = (STATS.days[k] || 0) + 15;
+    localStorage.setItem(STATS_KEY, JSON.stringify(STATS));
+    saveProgressDebounced();
+  }, 15000);
+  R.cleanup.push(() => { clearInterval(iv); evs.forEach(ev => body.removeEventListener(ev, markActive, { capture: true })); });
+}
+function streak() {
+  const min = 5 * 60; let n = 0; const d = new Date();
+  if ((STATS.days[dayKey(d)] || 0) < min) d.setDate(d.getDate() - 1);   // today not done yet doesn't break it
+  while ((STATS.days[dayKey(d)] || 0) >= min) { n++; d.setDate(d.getDate() - 1); }
+  return n;
+}
+// Estimated time left, from your own reading speed on this item
+function timeLeft(i) {
+  if (!i.timeSpent || i.timeSpent < 120 || i.done) return 0;
+  if (i.type === 'pdf') {
+    const seen = (i.seen || []).length; if (seen < 4 || !i.totalPages) return 0;
+    return Math.round((i.timeSpent / seen) * Math.max(0, i.totalPages - seen));
+  }
+  const f = i.maxFrac || 0; if (f < 0.05 || f >= 0.985) return 0;
+  return Math.round(i.timeSpent / f * (1 - f));
+}
+function renderToday() {
+  if (!ITEMS.length) { $('#todayCard').innerHTML = ''; return; }
+  const sec = STATS.days[dayKey()] || 0, goal = (S.goalMin || 30) * 60, pct = Math.min(1, sec / goal), C = 2 * Math.PI * 22, st = streak();
+  const week = [...Array(7)].reduce((a, _, k) => { const d = new Date(); d.setDate(d.getDate() - k); return a + (STATS.days[dayKey(d)] || 0); }, 0);
+  $('#todayCard').innerHTML = `<div class="today">
+    <svg class="ring" viewBox="0 0 52 52"><circle class="bg" cx="26" cy="26" r="22"/><circle class="fg" cx="26" cy="26" r="22"
+      stroke-dasharray="${C}" stroke-dashoffset="${C * (1 - pct)}" transform="rotate(-90 26 26)"/><text x="26" y="30" text-anchor="middle">${Math.round(pct * 100)}%</text></svg>
+    <div><div class="big">Today ${fmtDur(sec)} <span class="muted">/ ${S.goalMin || 30} min</span></div>
+    <div class="sub">${st ? '🔥 ' + st + '-day streak · ' : ''}This week ${fmtDur(week)}</div></div></div>`;
+}
+
+/* ---------------- 14. READER EXTRAS: auto-hide bars, pinch zoom ---------------- */
+function enableImmersive(scrollEventTarget, scrollEl) {
+  let lastY = scrollEl.scrollTop;
+  const on = () => {
+    const y = scrollEl.scrollTop, dy = y - lastY;
+    if (Date.now() - (R?.jumpAt || 0) < 600) { lastY = y; return; }
+    if (Math.abs(dy) < 8) return;
+    // hide while reading down; show when scrolling up or near the top
+    $('#reader').classList.toggle('immersive', dy > 0 && y > 80 && $('#sheet').classList.contains('hidden'));
+    lastY = y;
+  };
+  scrollEventTarget.addEventListener('scroll', on, { passive: true });
+  R.cleanup.push(() => scrollEventTarget.removeEventListener('scroll', on));
+}
+function enablePinch(body) {
+  let p = null;
+  const dist = (t) => Math.hypot(t[0].clientX - t[1].clientX, t[0].clientY - t[1].clientY);
+  const start = (e) => {
+    if (e.touches.length !== 2) return;
+    const r = body.getBoundingClientRect();
+    p = { d0: dist(e.touches), ratio: 1, mx: (e.touches[0].clientX + e.touches[1].clientX) / 2 - r.left, my: (e.touches[0].clientY + e.touches[1].clientY) / 2 - r.top };
+    R.wrap.style.transformOrigin = `${p.mx + body.scrollLeft}px ${p.my + body.scrollTop}px`;
+  };
+  const move = (e) => {
+    if (!p || e.touches.length !== 2) return;
+    e.preventDefault();                                   // stop the browser zooming the whole app
+    p.ratio = Math.min(4 / S.zoom, Math.max(0.6 / S.zoom, dist(e.touches) / p.d0));
+    R.wrap.style.transform = `scale(${p.ratio})`;
+  };
+  const end = (e) => {
+    if (!p || e.touches.length >= 2) return;
+    const { ratio, mx } = p; p = null;
+    R.wrap.style.transform = '';
+    if (Math.abs(ratio - 1) < 0.04) return;
+    const left = body.scrollLeft;
+    S.zoom = +(S.zoom * ratio).toFixed(2); saveSettings();
+    pdfRelayout();
+    body.scrollLeft = Math.max(0, (left + mx) * ratio - mx);   // keep the spot under your fingers in place
+  };
+  body.addEventListener('touchstart', start, { passive: true });
+  body.addEventListener('touchmove', move, { passive: false });
+  body.addEventListener('touchend', end); body.addEventListener('touchcancel', end);
+  R.cleanup.push(() => { body.removeEventListener('touchstart', start); body.removeEventListener('touchmove', move); body.removeEventListener('touchend', end); body.removeEventListener('touchcancel', end); });
+}
+
+/* ---------------- 15. CONTENTS · BOOKMARKS · SEARCH ---------------- */
+$('#readerToc').onclick = () => openToc(R?.item.type === 'pdf' && R.item.bookmarks?.length ? 'marks' : 'contents');
+function openToc(tab = 'contents') {
+  if (!R) return;
+  const isPdf = R.item.type === 'pdf', N = R.item.totalPages;
+  const body = openSheet(`
+    <input id="tocSearch" type="search" placeholder="Search in this document…" enterkeyhint="search">
+    ${isPdf ? `<label class="f">Jump to page</label>
+      <div class="slider-row"><input type="range" id="tocSlider" min="1" max="${N}" value="${R.curPage || 1}"><b id="tocPage">${R.curPage || 1} / ${N}</b></div>` : ''}
+    <div class="seg toc-tabs" style="margin-top:12px">
+      <button data-tab="contents">Contents</button><button data-tab="marks">Bookmarks</button>
+    </div>
+    <ul class="toc-list" id="tocList"></ul>`);
+  if (isPdf) {
+    const sl = $('#tocSlider', body);
+    sl.oninput = () => $('#tocPage').textContent = `${sl.value} / ${N}`;
+    sl.onchange = () => { pdfGoTo(+sl.value); closeSheet(); };
+  }
+  const show = (t) => { $$('[data-tab]', body).forEach(b => b.classList.toggle('on', b.dataset.tab === t)); t === 'marks' ? renderMarks() : renderContents(); };
+  $$('[data-tab]', body).forEach(b => b.onclick = () => show(b.dataset.tab));
+  const search = debounce(() => { const q = $('#tocSearch').value.trim(); if (q.length >= 2) runSearch(q); else show('contents'); }, 400);
+  $('#tocSearch').oninput = search;
+  show(tab);
+}
+const tocList = () => $('#tocList');
+
+async function renderContents() {
+  const ul = tocList(); ul.innerHTML = '<li class="muted">Loading…</li>';
+  if (R.item.type === 'pdf') {
+    const outline = await R.pdf.getOutline().catch(() => null);
+    if (!outline?.length) { ul.innerHTML = '<li class="muted">This PDF has no built-in chapter list. Use the page slider, Search or Bookmarks.</li>'; return; }
+    const flat = [];
+    (function walk(items, d) { for (const o of items) { if (flat.length > 400) return; flat.push({ title: o.title, dest: o.dest, d }); if (o.items?.length && d < 2) walk(o.items, d + 1); } })(outline, 0);
+    ul.innerHTML = flat.map((o, k) => `<li class="d${o.d}" data-k="${k}"><span>${esc(o.title)}</span><span class="pg" data-pg="${k}"></span></li>`).join('');
+    $$('li', ul).forEach(li => li.onclick = async () => { const pg = await destPage(flat[+li.dataset.k].dest); if (pg) { pdfGoTo(pg); closeSheet(); } });
+    // fill in page numbers in the background
+    for (let k = 0; k < flat.length && k < 150; k++) { const pg = await destPage(flat[k].dest); const el = ul.querySelector(`[data-pg="${k}"]`); if (!el) return; if (pg) el.textContent = 'p.' + pg; }
+    return;
+  }
+  const { doc, root } = textRoot();
+  const hs = [...root.querySelectorAll('h1,h2,h3')].filter(h => h.textContent.trim());
+  if (!hs.length) { ul.innerHTML = '<li class="muted">No headings in this document. Use Search or Bookmarks.</li>'; return; }
+  ul.innerHTML = hs.map((h, k) => `<li class="d${+h.tagName[1] - 1}" data-k="${k}"><span>${esc(h.textContent.trim().slice(0, 120))}</span></li>`).join('');
+  $$('li', ul).forEach(li => li.onclick = () => { closeSheet(); R.jumpAt = Date.now(); hs[+li.dataset.k].scrollIntoView({ block: 'start' }); });
+}
+async function destPage(dest) {
+  try {
+    if (typeof dest === 'string') dest = await R.pdf.getDestination(dest);
+    if (!Array.isArray(dest)) return null;
+    return typeof dest[0] === 'number' ? dest[0] + 1 : (await R.pdf.getPageIndex(dest[0])) + 1;
+  } catch { return null; }
+}
+function textRoot() {
+  if (R.frameDoc) return { doc: R.frameDoc, root: R.frameDoc.body };
+  return { doc: document, root: $('#readerBody .prose') };
+}
+
+function renderMarks() {
+  const ul = tocList(), i = R.item, isPdf = i.type === 'pdf';
+  const here = isPdf ? `Page ${R.curPage}` : `${Math.round((i.position?.frac || 0) * 100)}% point`;
+  const marks = (i.bookmarks || []).slice().sort((a, b) => (a.page || a.frac) - (b.page || b.frac));
+  ul.innerHTML = `<li id="addMark"><b>🔖 Bookmark ${here}</b></li>` + (marks.length ? marks.map((m, k) =>
+    `<li data-k="${k}"><span>${esc(m.label)}</span><span><span class="pg">${ago(m.at)}</span> <button class="del" data-del="${k}">✕</button></span></li>`).join('')
+    : '<li class="muted">No bookmarks yet.</li>');
+  $('#addMark').onclick = async () => {
+    const label = prompt('Name this bookmark:', isPdf ? `Page ${R.curPage}` : (R.frameDoc || document).getSelection()?.toString().slice(0, 40) || here);
+    if (label === null) return;
+    i.bookmarks = [...(i.bookmarks || []), isPdf ? { page: R.curPage, label: label || here, at: Date.now() } : { frac: i.position?.frac || 0, label: label || here, at: Date.now() }];
+    await saveProgress(); renderMarks(); toast('Bookmarked');
+  };
+  $$('li[data-k]', ul).forEach(li => li.onclick = async (e) => {
+    const m = marks[+li.dataset.k];
+    if (e.target.dataset.del !== undefined) { i.bookmarks = i.bookmarks.filter(x => x !== m); await saveProgress(); renderMarks(); return; }
+    closeSheet();
+    if (isPdf) pdfGoTo(m.page); else scrollToFrac(m.frac);
+  });
+}
+function scrollToFrac(f) {
+  R.jumpAt = Date.now();
+  if (R.frameDoc) { const s = R.frameDoc.scrollingElement; s.scrollTop = f * (s.scrollHeight - R.frame.contentWindow.innerHeight); }
+  else { const b = $('#readerBody'); b.scrollTop = f * (b.scrollHeight - b.clientHeight); }
+}
+
+let searchRun = 0;
+async function runSearch(q) {
+  const run = ++searchRun, ul = tocList(), ql = q.toLowerCase();
+  $$('[data-tab]').forEach(b => b.classList.remove('on'));
+  const snip = (t, at) => esc(t.slice(Math.max(0, at - 40), at)) + '<mark>' + esc(t.slice(at, at + q.length)) + '</mark>' + esc(t.slice(at + q.length, at + q.length + 60));
+  if (R.item.type === 'pdf') {
+    const N = R.item.totalPages, hits = [];
+    ul.innerHTML = '<li class="muted" id="sProg">Searching…</li>';
+    R.searchText = R.searchText || {};
+    for (let n = 1; n <= N; n++) {
+      if (run !== searchRun || !R) return;
+      if (R.searchText[n] === undefined) {
+        const tc = await (await R.pdf.getPage(n)).getTextContent();
+        R.searchText[n] = tc.items.map(x => x.str).join(' ').replace(/\s+/g, ' ');
+      }
+      const t = R.searchText[n], at = t.toLowerCase().indexOf(ql);
+      if (at >= 0) { hits.push({ n, html: snip(t, at) }); if (hits.length >= 150) break; }
+      if (n % 20 === 0 || n === N) {
+        ul.innerHTML = `<li class="muted">${hits.length} page${hits.length === 1 ? '' : 's'} found${n < N ? ` · searched ${n}/${N}…` : ''}</li>` +
+          hits.map(h => `<li data-n="${h.n}"><span>${h.html}</span><span class="pg">p.${h.n}</span></li>`).join('');
+        $$('li[data-n]', ul).forEach(li => li.onclick = () => { pdfGoTo(+li.dataset.n); closeSheet(); });
+      }
+    }
+    return;
+  }
+  const { doc, root } = textRoot(), hits = [];
+  const w = doc.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  for (let n = w.nextNode(); n && hits.length < 150; n = w.nextNode()) {
+    const t = n.textContent; let at = t.toLowerCase().indexOf(ql);
+    while (at >= 0 && hits.length < 150) { hits.push({ node: n, at, html: snip(t, at) }); at = t.toLowerCase().indexOf(ql, at + ql.length); }
+  }
+  ul.innerHTML = `<li class="muted">${hits.length} match${hits.length === 1 ? '' : 'es'}</li>` + hits.map((h, k) => `<li data-k="${k}"><span>${h.html}</span></li>`).join('');
+  $$('li[data-k]', ul).forEach(li => li.onclick = () => {
+    const h = hits[+li.dataset.k]; closeSheet();
+    const r = doc.createRange(); r.setStart(h.node, h.at); r.setEnd(h.node, h.at + q.length);
+    R.jumpAt = Date.now(); h.node.parentElement.scrollIntoView({ block: 'center' });
+    const win = doc.defaultView;
+    if (win.CSS?.highlights) { win.CSS.highlights.set('padhai-pick', new win.Highlight(r)); setTimeout(() => win.CSS.highlights.delete('padhai-pick'), 2500); }
+  });
+}
+
+/* ---------------- 16. REVISE (flashcards) ---------------- */
+// Simple Leitner boxes: "Got it" pushes a card further out (1, 3, 7, 14, 30 days), "Again" brings it back today.
+const BOX_DAYS = [0, 1, 3, 7, 14, 30];
+function dueCards() {
+  const now = Date.now();
+  return NOTES.filter(n => n.kind !== 'note' && (n.answer || '').trim() && (n.due || 0) <= now)
+    .sort((a, b) => (a.due || 0) - (b.due || 0) || (a.box || 0) - (b.box || 0));
+}
+$('#reviseBtn').onclick = () => {
+  const deck = dueCards().slice(0, 20); let k = 0, got = 0;
+  const show = () => {
+    if (k >= deck.length) {
+      openSheet(`<div class="flash"><h3>Done 🎉</h3><p>${got} of ${deck.length} known. Cards you missed come back today; the rest return in a few days.</p><div class="grow"></div><div class="actions"><button class="btn primary" id="fDone">Close</button></div></div>`);
+      $('#fDone').onclick = () => { closeSheet(); renderNotebook(); }; return;
+    }
+    const n = deck[k];
+    const body = openSheet(`<div class="flash">
+      <div class="count">${k + 1} / ${deck.length} · ${n.kind}${n.itemTitle ? ' · ' + esc(n.itemTitle) : ''}</div>
+      <div class="front">${esc(n.text)}</div>
+      <div class="back hidden" id="fBack">${esc(n.answer)}</div>
+      <div class="grow"></div>
+      <div class="actions" id="fShowRow"><button class="btn primary" id="fShow">Show answer</button></div>
+      <div class="actions hidden" id="fRate"><button class="btn" id="fAgain">Again</button><button class="btn primary" id="fGot">Got it ✓</button></div></div>`);
+    $('#fShow', body).onclick = () => { $('#fBack').classList.remove('hidden'); $('#fShowRow').classList.add('hidden'); $('#fRate').classList.remove('hidden'); };
+    const rate = async (ok) => {
+      n.box = ok ? Math.min(5, (n.box || 0) + 1) : 0;
+      n.due = Date.now() + BOX_DAYS[n.box] * 864e5 - (ok ? 0 : 1);
+      n.reviewed = Date.now(); if (ok) got++;
+      await DB.put('notes', n); k++; show();
+    };
+    $('#fAgain', body).onclick = () => rate(false); $('#fGot', body).onclick = () => rate(true);
+  };
+  show();
+};
+
+/* ---------------- quick category picker ---------------- */
+function catChips(inputSel) {
+  const input = $(inputSel), cats = categories().slice(1);
+  if (!cats.length) return;
+  const box = document.createElement('div'); box.className = 'catpick';
+  box.innerHTML = cats.map(c => `<button type="button">${esc(c)}</button>`).join('');
+  input.after(box);
+  $$('button', box).forEach(b => b.onclick = () => { input.value = b.textContent; });
 }
 
 /* ---------------- NAV ---------------- */

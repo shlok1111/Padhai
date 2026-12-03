@@ -22,6 +22,7 @@
   <!-- LIBRARY -->
   <main id="screen-library" class="screen active">
     <input id="searchBox" class="search hidden" type="search" placeholder="Search titles…">
+    <section id="todayCard"></section>
     <section id="continueCard"></section>
     <div class="chips" id="categoryChips"></div>
     <div class="sortrow">
@@ -43,6 +44,10 @@
 
   <!-- NOTEBOOK -->
   <main id="screen-notebook" class="screen">
+    <div class="revise-row">
+      <button class="btn primary" id="reviseBtn">🃏 Revise</button>
+      <span id="reviseInfo" class="muted small"></span>
+    </div>
     <div class="chips" id="noteFilters">
       <button class="chip active" data-f="all">All</button>
       <button class="chip" data-f="word">Words</button>
@@ -76,6 +81,7 @@
           <option value="dark">Dark</option>
         </select>
       </label>
+      <label class="row">Daily reading goal (min) <input id="goalMin" type="number" min="5" step="5" placeholder="30"></label>
       <label class="row">Darken PDF pages in dark theme
         <input type="checkbox" id="pdfInvert">
       </label>
@@ -119,6 +125,7 @@
 
 <!-- ============ READER ============ -->
 <div id="reader" class="hidden">
+  <div class="reader-head">
   <header class="reader-bar">
     <button class="icon-btn" id="readerBack" aria-label="Back">←</button>
     <div class="reader-title">
@@ -126,10 +133,12 @@
       <div id="readerPos" class="muted small"></div>
     </div>
     <button class="pick-btn" id="readerPick" aria-label="Tap-to-pick words">☝ Tap</button>
+    <button class="icon-btn" id="readerToc" aria-label="Contents, search, bookmarks">☰</button>
     <button class="icon-btn" id="readerDisplay" aria-label="Display">Aa</button>
     <button class="icon-btn" id="readerNotes" aria-label="Notes">✎<sup id="noteCount"></sup></button>
   </header>
   <div class="reader-progress"><div id="readerProgress"></div></div>
+  </div>
   <div id="readerBody"></div>
 
   <!-- selection bar -->
