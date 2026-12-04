@@ -56,8 +56,9 @@ const DB = {
 const SETTINGS_KEY = 'padhai.settings';
 const S = Object.assign({
   theme: 'light', pdfInvert: true, sort: 'priority', zoom: 1, fontSize: 18,
-  aiKey: '', aiModel: 'gemini-flash-latest', cleanCat: '', cleanDays: '', pickMode: true, pickTip: false, goalMin: 30,
+  aiKey: '', aiModel: '', cleanCat: '', cleanDays: '', pickMode: true, pickTip: false, goalMin: 30,
 }, JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}'));
+if (S.aiModel === 'gemini-flash-latest' || S.aiModel === 'gemini-2.5-flash' || S.aiModel === 'gemini-2.0-flash') S.aiModel = '';   // → Auto
 const saveSettings = () => localStorage.setItem(SETTINGS_KEY, JSON.stringify(S));
 // If Padhai is open twice (installed app + a browser tab), keep settings in step so one can't wipe the other's key
 window.addEventListener('storage', e => {
@@ -1019,29 +1020,66 @@ $('#readerNotes').onclick = () => {
 };
 
 /* ---------------- 10. MEANING + AI ---------------- */
-// Gemini call with automatic fallback if Google retires a model name
-async function gemini(prompt) {
+// Gemini, made resilient:
+//  • asks Google which models YOUR key can use (no guessing names like "3.5" vs "3.5-flash")
+//  • if a model is busy/overloaded or out of free quota, quietly tries the next one
+//  • remembers the last model that worked and tries it first next time
+const AI_FALLBACK = ['gemini-flash-latest', 'gemini-flash-lite-latest', 'gemini-2.5-flash', 'gemini-2.5-flash-lite'];
+const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+async function discoverModels(force) {
+  if (!S.aiKey) return [];
+  if (!force && S.aiModels?.length && Date.now() - (S.aiModelsAt || 0) < 3 * 864e5) return S.aiModels;
+  try {
+    const r = await fetch('https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000', { headers: { 'x-goog-api-key': S.aiKey } });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) return S.aiModels || [];
+    const skip = /image|tts|live|audio|transcri|embed|translate|omni|vision|robotics|computer|thinking-exp|learnlm|gemma/i;
+    const ver = (n) => parseFloat((n.match(/(\d+(?:\.\d+)?)/) || [0, 0])[1]);
+    const list = (d.models || [])
+      .filter(m => (m.supportedGenerationMethods || []).includes('generateContent'))
+      .map(m => m.name.replace(/^models\//, ''))
+      .filter(n => /flash/i.test(n) && !skip.test(n))
+      // newest first; full Flash before Flash-Lite; stable before preview/experimental; aliases (…-latest) first
+      .sort((a, b) => (/latest/.test(b) - /latest/.test(a)) || (ver(b) - ver(a)) || (/lite/.test(a) - /lite/.test(b)) || (/preview|exp/.test(a) - /preview|exp/.test(b)) || a.localeCompare(b));
+    S.aiModels = list.slice(0, 12); S.aiModelsAt = Date.now(); saveSettings();
+    return S.aiModels;
+  } catch { return S.aiModels || []; }
+}
+async function gemini(prompt, { timeoutMs = 25000 } = {}) {
   if (!S.aiKey) throw new Error('No Gemini key — add one in Settings');
-  const models = [...new Set([(S.aiModel || '').trim(), 'gemini-flash-latest', 'gemini-2.5-flash', 'gemini-2.0-flash'].filter(Boolean))];
-  let last = '';
-  for (const model of models) {
-    let r, data;
-    try {
-      r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
-        method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': S.aiKey },
-        body: JSON.stringify({ contents: [{ parts: [{ text: prompt }] }] }),
-      });
-      data = await r.json().catch(() => ({}));
-    } catch { throw new Error(navigator.onLine ? 'Could not reach Google AI' : 'You are offline'); }
-    if (r.ok) {
-      if (model !== S.aiModel) { S.aiModel = model; saveSettings(); }
-      return data.candidates?.[0]?.content?.parts?.map(p => p.text).join('') || '';
+  if (!navigator.onLine) throw new Error('You are offline');
+  const found = await discoverModels();
+  const order = [...new Set([S.aiModel, S.aiLastGood, ...found, ...AI_FALLBACK].filter(Boolean))].slice(0, 6);
+  let last = '', busy = 0;
+  for (const model of order) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const ctl = new AbortController(), t = setTimeout(() => ctl.abort(), timeoutMs);
+      let r, data;
+      try {
+        r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
+          method: 'POST', signal: ctl.signal, headers: { 'Content-Type': 'application/json', 'x-goog-api-key': S.aiKey },
+          body: JSON.stringify({ contents: [{ parts: [{ text: prompt }] }] }),
+        });
+        data = await r.json().catch(() => ({}));
+      } catch (e) { clearTimeout(t); last = e.name === 'AbortError' ? 'took too long' : 'network error'; busy++; break; }
+      clearTimeout(t);
+      if (r.ok) {
+        const text = data.candidates?.[0]?.content?.parts?.map(p => p.text).filter(Boolean).join('') || '';
+        if (!text && data.promptFeedback?.blockReason) throw new Error('Google declined to answer this one (' + data.promptFeedback.blockReason + ')');
+        if (S.aiLastGood !== model) { S.aiLastGood = model; saveSettings(); }
+        gemini.lastModel = model;
+        return text;
+      }
+      last = data.error?.message || 'HTTP ' + r.status;
+      if (r.status === 400 && /API key|API_KEY/i.test(last)) throw new Error('Key not valid — copy it again from aistudio.google.com/apikey');
+      if (r.status === 403) throw new Error('This key is not allowed to use Gemini (check it in AI Studio)');
+      // busy: one quick retry on the first model only, then move on (other models usually have spare capacity)
+      if (r.status === 503 || r.status === 500 || /overloaded|unavailable|try again/i.test(last)) { busy++; if (attempt === 0 && model === order[0]) { await sleep(1000); continue; } }
+      break;   // 404 (no such model), 429 (this model's free quota used up), or still busy → next model
     }
-    last = data.error?.message || 'HTTP ' + r.status;
-    if (r.status !== 404 && !/not found|not supported|deprecated/i.test(last)) break;   // key/quota problems: other models won't help
   }
-  if (/API key not valid|API_KEY_INVALID|invalid api key/i.test(last)) throw new Error('Key not valid — copy it again from aistudio.google.com/apikey');
-  if (/quota|rate|exhausted/i.test(last)) throw new Error('Free AI limit reached for now — try again in a minute');
+  if (busy) throw new Error("Google's AI is busy right now (tried " + order.length + ' models). Try again in a minute, or use "Ask Claude".');
+  if (/quota|rate|exhausted|429/i.test(last)) throw new Error('Free AI limit reached for now — it resets within a minute to a day. Use "Ask Claude" meanwhile.');
   throw new Error(last);
 }
 
@@ -1178,7 +1216,14 @@ async function askAI(q) {
     <div class="actions"><button class="btn" id="aiCopy">Copy</button><button class="btn primary" id="aiSave">${q.noteId ? 'Save as answer' : 'Save Q&A'}</button></div>`);
   let answer = '';
   try { answer = (await gemini(prompt)) || '(empty answer)'; $('#aiAns', body).textContent = answer; }
-  catch (e) { $('#aiAns', body).textContent = 'AI error: ' + e.message; }
+  catch (e) {
+    $('#aiAns', body).textContent = e.message;
+    const row = document.createElement('div'); row.className = 'actions';
+    row.innerHTML = '<button class="btn" id="aiRetry">Try again</button><button class="btn" id="aiClaude">Ask Claude instead</button>';
+    $('#aiAns', body).after(row);
+    $('#aiRetry', body).onclick = () => askAI(q);
+    $('#aiClaude', body).onclick = async () => { await copyText(prompt); window.open('https://claude.ai/new?q=' + encodeURIComponent(prompt), '_blank'); };
+  }
   $('#aiCopy', body).onclick = () => copyText(answer);
   $('#aiSave', body).onclick = async () => {
     if (q.noteId) { const n = NOTES.find(x => x.id === q.noteId); n.answer = answer; await DB.put('notes', n); }
@@ -1206,10 +1251,19 @@ function initSettingsUI() {
   $('#aiTest').onclick = async () => {
     if (!S.aiKey) return toast('Paste a key first');
     $('#aiStatus').textContent = 'Testing…';
-    try { const a = await gemini('Reply with just the word: OK'); $('#aiStatus').textContent = `✓ Works (${S.aiModel}) — ${a.trim().slice(0, 20)}`; }
-    catch (e) { $('#aiStatus').textContent = '✗ ' + e.message; }
+    try {
+      await discoverModels(true); fillModels();
+      const a = await gemini('Reply with just the word: OK');
+      $('#aiStatus').textContent = `✓ Works — answered by ${gemini.lastModel}`;
+    } catch (e) { $('#aiStatus').textContent = '✗ ' + e.message; }
   };
-  $('#aiModel').value = S.aiModel; $('#aiModel').oninput = e => { S.aiModel = e.target.value.trim(); saveSettings(); };
+  const fillModels = () => {
+    const list = [...new Set([...(S.aiModels || []), S.aiModel].filter(Boolean))];
+    $('#aiModel').innerHTML = `<option value="">Auto — pick a working one (recommended)</option>` + list.map(m => `<option value="${esc(m)}">${esc(m)}</option>`).join('');
+    $('#aiModel').value = S.aiModel || '';
+  };
+  fillModels();
+  $('#aiModel').onchange = e => { S.aiModel = e.target.value; saveSettings(); toast(S.aiModel ? 'Will try ' + S.aiModel + ' first' : 'Auto'); };
   $('#cleanCat').value = S.cleanCat; $('#cleanCat').onchange = e => { S.cleanCat = e.target.value.trim(); saveSettings(); };
   $('#cleanDays').value = S.cleanDays; $('#cleanDays').onchange = e => { S.cleanDays = e.target.value; saveSettings(); autoClean(); };
   $('#persistBtn').onclick = () => requestPersist(true);

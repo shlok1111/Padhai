@@ -107,7 +107,8 @@
       <label class="f" style="display:block;margin:6px 0 4px">Gemini key</label>
       <input id="aiKey" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="AIza…" style="width:100%;padding:10px 12px;border-radius:10px;border:1px solid var(--line);background:var(--bg);font-family:monospace">
       <div class="btnrow" style="margin-top:8px;align-items:center"><button class="btn" id="aiTest">Test key</button><span id="aiStatus" class="small muted"></span></div>
-      <label class="row">Model <input id="aiModel" placeholder="gemini-flash-latest"></label>
+      <label class="row">Model <select id="aiModel"></select></label>
+      <p class="muted small">Tap <b>Test key</b> to load the models your key can use. Auto switches to another model when one is busy.</p>
     </section>
 
     <section class="card">
