@@ -1,9 +1,10 @@
 // Service worker: caches the app itself so it opens instantly and works offline.
 // Your PDFs are NOT here — they live in IndexedDB.
 // When you change any app file, bump VERSION so phones fetch the new version.
-const VERSION = 'padhai-v8';
+const VERSION = 'padhai-v9';
 const SHELL = ['./', 'index.html', 'styles.css', 'app.js', 'manifest.webmanifest',
-  'icon-192.png', 'icon-512.png', 'lib/pdf.min.js', 'lib/pdf.worker.min.js', 'lib/marked.min.js', 'lib/supabase.js', 'sync.js'];
+  'icon-192.png', 'icon-512.png', 'lib/pdf.min.js', 'lib/pdf.worker.min.js', 'lib/marked.min.js', 'lib/supabase.js', 'sync.js',
+  'fonts/literata-latin-opsz-normal.woff2', 'fonts/literata-latin-opsz-italic.woff2', 'fonts/lexend-latin-wght-normal.woff2'];
 
 self.addEventListener('install', e => {
   e.waitUntil(caches.open(VERSION).then(c => c.addAll(SHELL)).then(() => self.skipWaiting()));

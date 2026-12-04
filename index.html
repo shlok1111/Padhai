@@ -3,7 +3,9 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
-<meta name="theme-color" content="#1f3a5f">
+<meta name="theme-color" content="#F4F6F8">
+<link rel="preload" href="fonts/literata-latin-opsz-normal.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="fonts/lexend-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
 <title>Padhai</title>
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="icon" href="icon-192.png">
@@ -15,15 +17,17 @@
 <!-- ============ MAIN SHELL ============ -->
 <div id="shell">
   <header class="topbar">
-    <h1 id="screenTitle">Library</h1>
-    <button class="icon-btn" id="searchToggle" aria-label="Search">⌕</button>
+    <div><h1 id="screenTitle">Library</h1><p id="screenSub"></p></div>
+    <button class="icon-btn" id="searchToggle" aria-label="Search titles"><svg class="i" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="m20 20-4.2-4.2"/></svg></button>
   </header>
 
   <!-- LIBRARY -->
   <main id="screen-library" class="screen active">
     <input id="searchBox" class="search hidden" type="search" placeholder="Search titles…">
-    <section id="todayCard"></section>
-    <section id="continueCard"></section>
+    <div class="library-top">
+      <section id="continueCard"></section>
+      <section id="todayCard"></section>
+    </div>
     <div class="chips" id="categoryChips"></div>
     <div class="sortrow">
       <span id="itemCount" class="muted"></span>
@@ -37,20 +41,21 @@
     </div>
     <ul id="itemList" class="item-list"></ul>
     <div id="emptyState" class="empty hidden">
-      <p class="big">Nothing here yet.</p>
-      <p>Tap <b>＋</b> to add PDFs, downloaded artifacts (HTML), Markdown or text files.</p>
+      <p class="big">Your shelf is empty</p>
+      <p>Add a textbook PDF, paste notes from a chat, or save a downloaded artifact.</p>
+      <button class="btn primary" id="emptyAdd">Add something to read</button>
     </div>
   </main>
 
   <!-- NOTEBOOK -->
   <main id="screen-notebook" class="screen">
     <div class="quickadd">
-      <textarea id="qaInput" rows="1" enterkeyhint="done" placeholder="Add a word or term — meaning added automatically"></textarea>
+      <textarea id="qaInput" rows="1" enterkeyhint="done" placeholder="Add a word or term"></textarea>
       <button class="btn primary" id="qaBtn">Add</button>
     </div>
-    <p class="muted small qa-tip">Paste a list to add many: one per line, or <i>word - meaning</i>.</p>
+    <p class="muted small qa-tip">The meaning is filled in for you. To add many, paste one per line, or <i>word - meaning</i>.</p>
     <div class="revise-row">
-      <button class="btn primary" id="reviseBtn">🃏 Revise</button>
+      <button class="btn primary" id="reviseBtn">Revise cards</button>
       <span id="reviseInfo" class="muted small"></span>
     </div>
     <div class="chips" id="noteFilters">
@@ -62,13 +67,13 @@
     </div>
     <ul id="noteList" class="note-list"></ul>
     <div id="notesEmpty" class="empty hidden">
-      <p class="big">No saved words or questions.</p>
-      <p>While reading, select any text and use the bar at the bottom to save it here.</p>
+      <p class="big">No words saved yet</p>
+      <p>Type one above, or long-press a word while reading and tap ＋ Word.</p>
     </div>
   </main>
 
   <!-- SETTINGS -->
-  <main id="screen-settings" class="screen">
+  <main id="screen-settings" class="screen"><div id="settingsCols">
     <section class="card" id="syncCard"></section>
 
     <section class="card">
@@ -88,6 +93,7 @@
           <option value="dark">Dark</option>
         </select>
       </label>
+      <label class="row">Your name <input id="userName" placeholder="for the greeting"></label>
       <label class="row">Daily reading goal (min) <input id="goalMin" type="number" min="5" step="5" placeholder="30"></label>
       <label class="row">Darken PDF pages in dark theme
         <input type="checkbox" id="pdfInvert">
@@ -121,15 +127,17 @@
       </div>
       <input type="file" id="importFile" accept=".json" hidden>
     </section>
-    <p class="muted center">Padhai v1 · everything stays on this phone</p>
+    </div>
+    <p class="muted center small">Your files stay on this device unless you put them in the cloud.</p>
   </main>
 
-  <button id="fab" class="fab" aria-label="Add">＋</button>
+  <button id="fab" class="fab" aria-label="Add"><svg class="i" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg></button>
 
   <nav class="bottomnav">
-    <button data-screen="library" class="active"><span>📚</span>Library</button>
-    <button data-screen="notebook"><span>📝</span>Notebook</button>
-    <button data-screen="settings"><span>⚙</span>Settings</button>
+    <div class="brand"><span class="hl">Padhai</span></div>
+    <button data-screen="library" class="active"><span class="pip"></span><svg class="i" viewBox="0 0 24 24"><path d="M4 5.5A2.5 2.5 0 0 1 6.5 3H20v15H6.5A2.5 2.5 0 0 0 4 20.5z"/><path d="M4 20.5A2.5 2.5 0 0 0 6.5 23H20v-5"/><path d="M9 7h7"/></svg>Library</button>
+    <button data-screen="notebook"><span class="pip"></span><svg class="i" viewBox="0 0 24 24"><path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M14 3v6h6"/><path d="M8 13h8M8 17h5"/></svg>Notebook</button>
+    <button data-screen="settings"><span class="pip"></span><svg class="i" viewBox="0 0 24 24"><path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12M20 18h0"/><circle cx="16" cy="6" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="18" cy="18" r="2"/></svg>Settings</button>
   </nav>
 </div>
 
@@ -137,14 +145,14 @@
 <div id="reader" class="hidden">
   <div class="reader-head">
   <header class="reader-bar">
-    <button class="icon-btn" id="readerBack" aria-label="Back">←</button>
+    <button class="icon-btn" id="readerBack" aria-label="Back to library"><svg class="i" viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></svg></button>
     <div class="reader-title">
       <div id="readerTitle"></div>
       <div id="readerPos" class="muted small"></div>
     </div>
-    <button class="icon-btn" id="readerToc" aria-label="Contents, search, bookmarks">☰</button>
+    <button class="icon-btn" id="readerToc" aria-label="Contents, search, bookmarks"><svg class="i" viewBox="0 0 24 24"><path d="M9 6h11M9 12h11M9 18h11"/><circle cx="4.5" cy="6" r=".8"/><circle cx="4.5" cy="12" r=".8"/><circle cx="4.5" cy="18" r=".8"/></svg></button>
     <button class="icon-btn" id="readerDisplay" aria-label="Display">Aa</button>
-    <button class="icon-btn" id="readerNotes" aria-label="Notes">✎<sup id="noteCount"></sup></button>
+    <button class="icon-btn" id="readerNotes" aria-label="Notes for this document"><svg class="i" viewBox="0 0 24 24"><path d="M4 20h4L19 9l-4-4L4 16z"/><path d="M13.5 6.5l4 4"/></svg><sup id="noteCount"></sup></button>
   </header>
   <div class="reader-progress"><div id="readerProgress"></div></div>
   </div>

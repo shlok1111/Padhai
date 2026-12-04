@@ -88,6 +88,7 @@ function toast(msg, ms = 2200) {
   clearTimeout(toast._t); toast._t = setTimeout(() => t.classList.add('hidden'), ms);
 }
 function openSheet(html) {
+  $('#toast').classList.add('hidden');
   $('#sheetBody').innerHTML = html;
   $('#sheet').classList.remove('hidden'); $('#sheetBackdrop').classList.remove('hidden');
   $('#sheet').scrollTop = 0;
@@ -137,52 +138,104 @@ function renderLibrary() {
   $('#categoryChips').innerHTML = categories().map(c =>
     `<button class="chip ${c === activeCat ? 'active' : ''}" data-c="${esc(c)}">${esc(c)}</button>`).join('');
   $$('#categoryChips .chip').forEach(b => b.onclick = () => { activeCat = b.dataset.c; renderLibrary(); });
+  $('#categoryChips').classList.toggle('hidden', categories().length <= 2);
 
   renderToday();
-  // Continue card = most recently opened unfinished item
-  const last = ITEMS.filter(i => i.lastOpened && !i.done).sort((a, b) => b.lastOpened - a.lastOpened)[0];
-  $('#continueCard').innerHTML = last && !query ? `
-    <div class="continue" data-id="${last.id}">
-      <div class="label">Continue reading</div>
-      <div class="title">${esc(last.title)}</div>
-      <div class="bar"><div style="width:${last.progress}%"></div></div>
-      <div class="meta">${last.progress}% · ${posLabel(last)}${timeLeft(last) ? ' · ≈ ' + fmtDur(timeLeft(last)) + ' left' : ''}</div>
-    </div>` : '';
-  if (last) $('#continueCard .continue')?.addEventListener('click', () => openReader(last.id));
+  // Hero: the book you were last reading (or, on day one, your top-priority unread one)
+  const last = ITEMS.filter(i => i.lastOpened && !i.done).sort((a, b) => b.lastOpened - a.lastOpened)[0]
+    || sortItems(ITEMS.filter(i => !i.done && i.type !== 'link'))[0];
+  if (last && !query) {
+    const tl = timeLeft(last), started = !!last.lastOpened;
+    $('#continueCard').innerHTML = `
+      <div class="hero on-panel" data-id="${last.id}">
+        <div class="cover">${coverInner(last)}</div>
+        <div>
+          <h2><span class="hl" style="--p:${last.progress}%">${esc(last.title)}</span></h2>
+          <p>${started ? posLabel(last) : 'Not started yet'}</p>
+          ${tl ? `<p>About ${fmtDur(tl)} left at your pace</p>` : ''}
+          <button class="resume">${started ? 'Resume reading' : 'Start reading'}</button>
+        </div>
+      </div>`;
+    $('#continueCard .hero').onclick = () => openReader(last.id);
+  } else $('#continueCard').innerHTML = '';
 
-  // List
+  // Shelf
   let list = ITEMS;
   if (activeCat !== 'All') list = list.filter(i => (i.category || 'Uncategorised') === activeCat);
   if (query) list = list.filter(i => i.title.toLowerCase().includes(query));
   list = sortItems(list);
-  $('#itemCount').textContent = `${list.length} item${list.length === 1 ? '' : 's'}`;
+  $('#itemCount').textContent = `${list.length} on the shelf`;
   $('#emptyState').classList.toggle('hidden', ITEMS.length > 0);
-  $('#itemList').innerHTML = list.map(i => `
-    <li class="item ${i.done ? 'done' : ''}" data-id="${i.id}">
-      <div class="badge">${i.type.toUpperCase()}</div>
-      <div class="body">
-        <div class="t">${esc(i.title)}</div>
-        <div class="m">
-          <span class="prio prio-${i.priority}">${PRIO[i.priority]}</span>
-          <span>${i.cloud ? '☁ ' : ''}${esc(i.category || 'Uncategorised')}</span>
-          <span>${i.done ? '✓ Done' : i.progress + '%'}</span>
-          ${!i.done && timeLeft(i) ? `<span>≈ ${fmtDur(timeLeft(i))} left</span>` : ''}
-          ${i.fileGone ? '<span>file cleaned</span>' : ''}
-        </div>
-        <div class="pbar"><div style="width:${i.done ? 100 : i.progress}%"></div></div>
-      </div>
-      <button class="more" data-more="${i.id}" aria-label="Edit">⋯</button>
-    </li>`).join('');
-  $$('#itemList .item').forEach(li => li.onclick = (e) => {
+  $('.sortrow').classList.toggle('hidden', !ITEMS.length);
+  $('#itemList').innerHTML = list.map(i => {
+    const p = i.done ? 100 : i.progress || 0, tl = !i.done && timeLeft(i);
+    const meta = i.done ? 'Finished' : i.type === 'link' ? 'Saved link' : !i.lastOpened ? 'Not started' : tl ? `${p}% read, ${fmtDur(tl)} left` : `${p}% read`;
+    return `<li class="book ${i.fileGone && !i.cloud ? 'dim' : ''}" data-id="${i.id}">
+      <div class="cover">${coverInner(i)}</div>
+      <button class="more" data-more="${i.id}" aria-label="Options for ${esc(i.title)}">⋯</button>
+      <h3><span class="hl" style="--p:${p}%">${esc(i.title)}</span></h3>
+      <div class="meta">${meta}</div>
+    </li>`;
+  }).join('');
+  $$('#itemList .book').forEach(li => li.onclick = (e) => {
     if (e.target.dataset.more) { e.stopPropagation(); editItem(e.target.dataset.more); return; }
     openReader(li.dataset.id);
   });
+  queueCovers();
+}
+
+/* ---- covers: page 1 of each PDF, or a typeset cover for notes/pages ---- */
+const KIND = { pdf: 'PDF', md: 'Notes', html: 'Web page', txt: 'Text', link: 'Link' };
+const CLOUD_SVG = '<svg class="i" viewBox="0 0 24 24"><path d="M7 18h10a4 4 0 0 0 .5-8 6 6 0 0 0-11.4 1.6A3.3 3.3 0 0 0 7 18z"/></svg>';
+function coverInner(i) {
+  let h = 0; for (const c of i.title) h = (h * 31 + c.charCodeAt(0)) >>> 0;
+  const face = i.cover ? `<img src="${i.cover}" alt="" loading="lazy">`
+    : `<div class="gen h${h % 4}"><div class="rule"></div><div class="gt">${esc(i.title)}</div><div class="gk">${KIND[i.type] || ''}</div></div>`;
+  return face + (i.priority === 1 && !i.done ? '<span class="ribbon" title="High priority"></span>' : '')
+    + (i.cloud ? `<span class="cloud" title="In your cloud">${CLOUD_SVG}</span>` : '')
+    + (i.done ? '<span class="doneMark">Finished</span>' : '');
+}
+const coverQ = new Set(); let coverBusy = false;
+function queueCovers() {
+  ITEMS.filter(i => i.type === 'pdf' && !i.cover && !i.fileGone && !i.coverFailed).forEach(i => coverQ.add(i.id));
+  runCovers();
+}
+async function runCovers() {
+  if (coverBusy) return; coverBusy = true;
+  try {
+    while (coverQ.size) {
+      if (R) { await sleep(2000); continue; }              // never compete with the open book
+      const id = coverQ.values().next().value; coverQ.delete(id);
+      const i = ITEMS.find(x => x.id === id); if (!i || i.cover) continue;
+      const rec = await DB.get('files', id); if (!rec) continue;
+      try {
+        const pdf = await pdfjsLib.getDocument({ data: new Uint8Array(await rec.blob.arrayBuffer()) }).promise;
+        const page = await pdf.getPage(1), w = page.getViewport({ scale: 1 }).width, vp = page.getViewport({ scale: 300 / w });
+        const c = document.createElement('canvas'); c.width = vp.width; c.height = vp.height;
+        await page.render({ canvasContext: c.getContext('2d', { alpha: false }), viewport: vp }).promise;
+        i.cover = c.toDataURL('image/webp', 0.72);
+        if (!i.totalPages) i.totalPages = pdf.numPages;
+        pdf.destroy(); c.width = 0;
+      } catch { i.coverFailed = true; }
+      await DB.put('items', i, true);
+      if (currentScreen === 'library' && !R) {
+        const el = document.querySelector(`.book[data-id="${id}"] .cover`); if (el) el.innerHTML = coverInner(i);
+        const he = document.querySelector(`.hero[data-id="${id}"] .cover`); if (he) he.innerHTML = coverInner(i);
+      }
+    }
+  } finally { coverBusy = false; }
+}
+
+function greeting() {
+  const h = new Date().getHours();
+  const g = h < 5 ? 'Up late' : h < 12 ? 'Good morning' : h < 17 ? 'Good afternoon' : 'Good evening';
+  return S.userName ? `${g}, ${S.userName}` : g;
 }
 
 function posLabel(i) {
-  if (i.type === 'pdf') return `page ${i.position?.page || 1} of ${i.totalPages || '?'}`;
-  if (i.type === 'link') return 'link';
-  return `${i.progress}% scrolled`;
+  if (i.type === 'pdf') return `Page ${i.position?.page || 1} of ${i.totalPages || '?'}`;
+  if (i.type === 'link') return 'Saved link';
+  return `${i.progress}% read`;
 }
 
 /* ---------------- 5. ADD / EDIT ---------------- */
@@ -434,13 +487,16 @@ function openLink(item) {
 async function closeReader() {
   if (!R) return;
   await saveProgress(true);
+  const it = R.item, sess = R.sess && { ...R.sess, title: it.title, type: it.type, progress: it.done ? 100 : it.progress || 0,
+    seenNow: (it.seen || []).length, words: NOTES.filter(n => n.itemId === it.id && (n.created || 0) >= R.sess.at).length };
   R.cleanup.forEach(fn => fn());
   if (R.pdf) R.pdf.destroy();
   R = null;
   $('#reader').classList.add('hidden'); $('#readerBody').innerHTML = ''; hideSelBar();
   if (updateReady) return location.reload();
-  refresh();
+  await refresh();
   window.Sync?.soon();
+  if (sess && sess.sec >= 60) showSessionSummary(sess);
 }
 $('#readerBack').onclick = () => history.back();
 // Android back button: first closes an open panel, then the reader.
@@ -455,7 +511,7 @@ function setPosition(pos, progress) {
   i.position = Object.assign(i.position || {}, pos);
   i.progress = Math.max(i.done ? 100 : 0, Math.min(100, Math.round(progress)));
   $('#readerProgress').style.width = i.progress + '%';
-  $('#readerPos').textContent = i.type === 'pdf' ? `p. ${pos.page}/${i.totalPages} · ${i.progress}% read` : `${i.progress}% read`;
+  $('#readerPos').textContent = i.type === 'pdf' ? `Page ${pos.page} of ${i.totalPages}, ${i.progress}% read` : `${i.progress}% read`;
   saveProgressDebounced();
 }
 async function saveProgress() { if (R) await DB.put('items', R.item); }
@@ -941,9 +997,9 @@ function updateNoteCount() {
 }
 
 function noteCard(n, opts = {}) {
-  const src = n.itemTitle ? `${esc(n.itemTitle)}${n.page ? ' · p.' + n.page : ''}` : '';
+  const src = n.itemTitle ? `${esc(n.itemTitle)}${n.page ? ', page ' + n.page : ''}` : '';
   return `<li class="note${n.pending ? ' pending' : ''}" data-id="${n.id}">
-    <div class="kind">${n.kind}${n.answer ? '' : n.kind !== 'note' ? ' · unanswered' : ''}</div>
+    <div class="kind ${n.kind}">${{ word: 'Word', question: 'Question', note: 'Note' }[n.kind]}${n.answer || n.kind === 'note' ? '' : ', no answer yet'}${n.meaningSrc ? `, meaning from ${n.meaningSrc}` : ''}</div>
     ${n.quote ? `<div class="quote small">${esc(n.quote.slice(0, 200))}</div>` : ''}
     <div class="text" contenteditable="plaintext-only" spellcheck="false" data-edit="${n.id}">${esc(n.text)}</div>
     ${src && !opts.hideSrc ? `<div class="src" data-open="${n.itemId}" data-page="${n.page || ''}">${src}</div>` : ''}
@@ -984,7 +1040,7 @@ function wireNotes(container) {
 
 function renderNotebook() {
   const due = dueCards();
-  $('#reviseInfo').textContent = due.length ? `${due.length} card${due.length > 1 ? 's' : ''} due · words & questions with an answer` : 'Nothing due. Cards = saved words/questions that have a meaning or answer.';
+  $('#reviseInfo').textContent = due.length ? `${due.length} ${due.length > 1 ? 'cards' : 'card'} due today` : 'Nothing due. Words and questions with an answer become cards.';
   $('#reviseBtn').disabled = !due.length;
   let list = NOTES.slice().sort((a, b) => b.created - a.created);
   if (noteFilter === 'open') list = list.filter(n => n.kind !== 'note' && !n.answer);
@@ -1242,6 +1298,7 @@ function setTheme(t) {
 }
 function initSettingsUI() {
   $('#themeSelect').value = S.theme; $('#themeSelect').onchange = e => setTheme(e.target.value);
+  $('#userName').value = S.userName || ''; $('#userName').oninput = e => { S.userName = e.target.value.trim(); saveSettings(); };
   $('#goalMin').value = S.goalMin; $('#goalMin').onchange = e => { S.goalMin = Math.max(5, +e.target.value || 30); saveSettings(); renderToday(); };
   $('#pdfInvert').checked = S.pdfInvert; $('#pdfInvert').onchange = e => { S.pdfInvert = e.target.checked; saveSettings(); setTheme(S.theme); };
   // saves on every keystroke/paste (no need to tap elsewhere), so an app reload can't lose it
@@ -1343,12 +1400,13 @@ const dayKey = (d = new Date()) => d.toLocaleDateString('en-CA');      // YYYY-M
 function markActive() { if (R) R.lastActive = Date.now(); }
 function startSession() {
   R.lastActive = Date.now();
+  R.sess = { at: Date.now(), sec: 0, seen0: (R.item.seen || []).length };
   const evs = ['scroll', 'click', 'touchstart', 'keydown'];
   const body = $('#readerBody');
   evs.forEach(ev => body.addEventListener(ev, markActive, { passive: true, capture: true }));
   const iv = setInterval(() => {
     if (!R || document.hidden || Date.now() - R.lastActive > 90000) return;
-    R.item.timeSpent = (R.item.timeSpent || 0) + 15;
+    R.item.timeSpent = (R.item.timeSpent || 0) + 15; R.sess.sec += 15;
     const k = dayKey(); STATS.days[k] = (STATS.days[k] || 0) + 15;
     localStorage.setItem(STATS_KEY, JSON.stringify(STATS));
     saveProgressDebounced();
@@ -1373,13 +1431,33 @@ function timeLeft(i) {
 }
 function renderToday() {
   if (!ITEMS.length) { $('#todayCard').innerHTML = ''; return; }
-  const sec = STATS.days[dayKey()] || 0, goal = (S.goalMin || 30) * 60, pct = Math.min(1, sec / goal), C = 2 * Math.PI * 22, st = streak();
-  const week = [...Array(7)].reduce((a, _, k) => { const d = new Date(); d.setDate(d.getDate() - k); return a + (STATS.days[dayKey(d)] || 0); }, 0);
+  const goal = (S.goalMin || 30) * 60, sec = STATS.days[dayKey()] || 0, st = streak();
+  const days = [...Array(7)].map((_, k) => { const d = new Date(); d.setDate(d.getDate() - (6 - k)); return { v: STATS.days[dayKey(d)] || 0, d }; });
+  const max = Math.max(goal, ...days.map(x => x.v));
+  const bars = days.map((x, k) => `<span class="${k === 6 ? 'now' : x.v >= goal ? 'met' : ''}" style="height:${Math.max(4, Math.round(x.v / max * 40))}px"
+    title="${x.d.toLocaleDateString(undefined, { weekday: 'short' })}: ${fmtDur(x.v)}"></span>`).join('');
   $('#todayCard').innerHTML = `<div class="today">
-    <svg class="ring" viewBox="0 0 52 52"><circle class="bg" cx="26" cy="26" r="22"/><circle class="fg" cx="26" cy="26" r="22"
-      stroke-dasharray="${C}" stroke-dashoffset="${C * (1 - pct)}" transform="rotate(-90 26 26)"/><text x="26" y="30" text-anchor="middle">${Math.round(pct * 100)}%</text></svg>
-    <div><div class="big">Today ${fmtDur(sec)} <span class="muted">/ ${S.goalMin || 30} min</span></div>
-    <div class="sub">${st ? '🔥 ' + st + '-day streak · ' : ''}This week ${fmtDur(week)}</div></div></div>`;
+    <div><div class="num">${Math.floor(sec / 60)}</div><div class="lbl">of ${S.goalMin || 30} min today</div></div>
+    <div class="week" aria-label="Reading time, last 7 days">${bars}</div>
+    <div class="streak">${st ? `<b>${st}</b>${st === 1 ? 'day' : 'days'} in a row` : 'Read 5 min to start a streak'}</div>
+  </div>`;
+}
+
+// After a reading session: what you did, and how far today's goal is (the marker sweeps across it)
+function showSessionSummary(s) {
+  const today = STATS.days[dayKey()] || 0, goal = (S.goalMin || 30) * 60;
+  const pct = Math.min(100, Math.round(today / goal * 100)), pages = s.type === 'pdf' ? s.seenNow - s.seen0 : null;
+  const body = openSheet(`<div class="session">
+    <h3>${esc(s.title)}</h3>
+    <div class="big">${fmtDur(s.sec)}</div>
+    <div class="facts">
+      ${pages !== null ? `<div><b>${pages}</b>new ${pages === 1 ? 'page' : 'pages'}</div>` : ''}
+      <div><b>${s.progress}%</b>of it read</div>
+      <div><b>${s.words}</b>${s.words === 1 ? 'word' : 'words'} saved</div>
+    </div>
+    <p class="goal"><span class="hl" style="--p:${pct}%">${today >= goal ? "Today's goal reached" : `${fmtDur(goal - today)} left for today's goal`}</span></p>
+    <div class="actions"><button class="btn primary" id="sessDone">Done</button></div></div>`);
+  $('#sessDone', body).onclick = closeSheet;
 }
 
 /* ---------------- 14. READER EXTRAS: auto-hide bars, pinch zoom ---------------- */
@@ -1606,7 +1684,9 @@ function switchScreen(name) {
   currentScreen = name;
   $$('.screen').forEach(s => s.classList.toggle('active', s.id === 'screen-' + name));
   $$('.bottomnav button').forEach(b => b.classList.toggle('active', b.dataset.screen === name));
-  $('#screenTitle').textContent = { library: 'Library', notebook: 'Notebook', settings: 'Settings' }[name];
+  $('#screenTitle').textContent = name === 'library' ? greeting() : { notebook: 'Notebook', settings: 'Settings' }[name];
+  $('#screenSub').textContent = name === 'library' ? new Date().toLocaleDateString(undefined, { weekday: 'long', day: 'numeric', month: 'long' })
+    : name === 'notebook' ? `${NOTES.length} saved, ${dueCards().length} due for revision` : '';
   $('#fab').classList.toggle('hidden', name === 'settings');
   $('#searchToggle').classList.toggle('hidden', name !== 'library');
   if (name === 'notebook') renderNotebook();
@@ -1629,6 +1709,8 @@ async function refresh() { await loadItems(); renderLibrary(); }
   await loadItems();
   NOTES = await DB.all('notes');
   renderLibrary();
+  switchScreen('library');
+  $('#emptyAdd').onclick = () => addLibrarySheet();
   await processInbox();
   window.Sync?.init().catch(e => console.warn('sync init', e));
   autoClean();

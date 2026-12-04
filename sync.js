@@ -10,7 +10,7 @@
 const SB_URL = 'https://hbcycuvndpoyegwxwmwy.supabase.co';
 const SB_KEY = 'sb_publishable_jf-ywvuGIca_rPGJaFM9LQ_T77-CCk1';
 const MAX_UPLOAD = 50 * 1024 * 1024;          // Supabase free plan: 50 MB per file
-const LOCAL_ONLY = ['fileGone', 'syncedAt', 'uploadedAt', 'cloudError'];   // never sent to the cloud
+const LOCAL_ONLY = ['fileGone', 'syncedAt', 'uploadedAt', 'cloudError', 'cover', 'coverFailed'];   // covers are rebuilt on each device   // never sent to the cloud
 
 const Sync = {
   sb: null, user: null, busy: false, again: false,
