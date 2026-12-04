@@ -44,6 +44,11 @@
 
   <!-- NOTEBOOK -->
   <main id="screen-notebook" class="screen">
+    <div class="quickadd">
+      <textarea id="qaInput" rows="1" enterkeyhint="done" placeholder="Add a word or term — meaning added automatically"></textarea>
+      <button class="btn primary" id="qaBtn">Add</button>
+    </div>
+    <p class="muted small qa-tip">Paste a list to add many: one per line, or <i>word - meaning</i>.</p>
     <div class="revise-row">
       <button class="btn primary" id="reviseBtn">🃏 Revise</button>
       <span id="reviseInfo" class="muted small"></span>
@@ -98,9 +103,11 @@
 
     <section class="card">
       <h3>AI answers (optional)</h3>
-      <p class="muted">Paste a free Gemini API key (aistudio.google.com) to get answers inside the app. Without a key, "Ask AI" opens Claude with your question pre-filled and copied.</p>
-      <label class="row">Gemini key <input id="aiKey" type="password" placeholder="AIza…"></label>
-      <label class="row">Model <input id="aiModel" placeholder="gemini-2.5-flash"></label>
+      <p class="muted">Get a free key at <b>aistudio.google.com/apikey</b> → "Create API key" → copy, paste below. With a key, meanings and answers appear inside the app. Without one, "Ask AI" opens Claude instead.</p>
+      <label class="f" style="display:block;margin:6px 0 4px">Gemini key</label>
+      <input id="aiKey" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="AIza…" style="width:100%;padding:10px 12px;border-radius:10px;border:1px solid var(--line);background:var(--bg);font-family:monospace">
+      <div class="btnrow" style="margin-top:8px;align-items:center"><button class="btn" id="aiTest">Test key</button><span id="aiStatus" class="small muted"></span></div>
+      <label class="row">Model <input id="aiModel" placeholder="gemini-flash-latest"></label>
     </section>
 
     <section class="card">

@@ -28,17 +28,34 @@ const Sync = {
   },
 
   // ---------- account ----------
+  msg(t, bad) { const m = document.getElementById('sbMsg'); if (m) { m.textContent = t; m.style.color = bad ? '#b91c1c' : ''; } },
+  busyBtns(on) { ['sbIn', 'sbUp'].forEach(id => { const b = document.getElementById(id); if (b) b.disabled = on; }); },
+  explain(error) {
+    const c = error.code || '', m = error.message || '';
+    if (c === 'invalid_credentials' || /invalid login/i.test(m)) return 'Wrong email or password. (No account yet? Tap "Create account" once.)';
+    if (c === 'email_not_confirmed' || /not confirmed/i.test(m)) return 'Account not confirmed yet. Open the email from Supabase, then log in.';
+    if (c === 'user_already_exists' || /already registered/i.test(m)) return 'This email already has an account — use Log in.';
+    if (/rate limit|security purposes|429/i.test(m)) return 'Too many tries — wait a minute, then try once.';
+    return m;
+  },
   async signIn(email, password) {
+    email = email.trim().toLowerCase();
+    if (!email || !password) return this.msg('Enter email and password', true);
+    this.busyBtns(true); this.msg('Logging in…');
     const { error } = await this.sb.auth.signInWithPassword({ email, password });
-    if (error) return toast(error.message.includes('not confirmed') ? 'Confirm your email first (check inbox), then log in' : error.message, 4500);
+    this.busyBtns(false);
+    if (error) return this.msg(this.explain(error), true);
     toast('Logged in — syncing…'); this.run();
   },
   async signUp(email, password) {
-    if (password.length < 6) return toast('Password needs at least 6 characters');
+    email = email.trim().toLowerCase();
+    if (!email || password.length < 6) return this.msg('Enter your email and a password of 6+ characters', true);
+    this.busyBtns(true); this.msg('Creating account…');
     const { data, error } = await this.sb.auth.signUp({ email, password, options: { emailRedirectTo: location.origin + location.pathname } });
-    if (error) return toast(error.message, 4500);
+    this.busyBtns(false);
+    if (error) return this.msg(this.explain(error), true);
     if (data.session) { toast('Account created — syncing…'); this.run(); }
-    else toast('Account created. Open the confirmation email, then come back and log in.', 6000);
+    else this.msg('Account created. Confirm it from the email, then tap Log in.');
   },
   async signOut() { await this.sb.auth.signOut(); this.user = null; this.renderSettings(); toast('Logged out (everything stays on this phone)'); },
 
@@ -199,7 +216,8 @@ const Sync = {
         <p class="muted">Log in to read chosen files on any device (phone, laptop). Free space: 1 GB, max 50 MB per file. Only items you switch to ☁ are uploaded.</p>
         <label class="row">Email <input id="sbEmail" type="email" autocomplete="username"></label>
         <label class="row">Password <input id="sbPass" type="password" autocomplete="current-password"></label>
-        <div class="btnrow"><button class="btn primary" id="sbIn">Log in</button><button class="btn" id="sbUp">Create account</button></div>`;
+        <div class="btnrow"><button class="btn primary" id="sbIn">Log in</button><button class="btn" id="sbUp">Create account</button></div>
+        <p id="sbMsg" class="small" style="margin-top:8px"></p>`;
       $('#sbIn').onclick = () => this.signIn($('#sbEmail').value.trim(), $('#sbPass').value);
       $('#sbUp').onclick = () => this.signUp($('#sbEmail').value.trim(), $('#sbPass').value);
       return;

@@ -56,9 +56,15 @@ const DB = {
 const SETTINGS_KEY = 'padhai.settings';
 const S = Object.assign({
   theme: 'light', pdfInvert: true, sort: 'priority', zoom: 1, fontSize: 18,
-  aiKey: '', aiModel: 'gemini-2.5-flash', cleanCat: '', cleanDays: '', pickMode: true, pickTip: false, goalMin: 30,
+  aiKey: '', aiModel: 'gemini-flash-latest', cleanCat: '', cleanDays: '', pickMode: true, pickTip: false, goalMin: 30,
 }, JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}'));
 const saveSettings = () => localStorage.setItem(SETTINGS_KEY, JSON.stringify(S));
+// If Padhai is open twice (installed app + a browser tab), keep settings in step so one can't wipe the other's key
+window.addEventListener('storage', e => {
+  if (e.key !== SETTINGS_KEY || !e.newValue) return;
+  Object.assign(S, JSON.parse(e.newValue));
+  const k = document.getElementById('aiKey'); if (k && document.activeElement !== k) k.value = S.aiKey;
+});
 
 /* ---------------- 3. HELPERS ---------------- */
 const $ = (s, el = document) => el.querySelector(s);
@@ -526,7 +532,7 @@ function wordRangeAt(doc, x, y) {
   while (e > s && /[-'’]/.test(t[e - 1])) e--;
   const wr = doc.createRange(); wr.setStart(node, s); wr.setEnd(node, e);
   const b = wr.getBoundingClientRect();     // make sure the finger was actually on this word
-  if (x < b.left - 8 || x > b.right + 8 || y < b.top - 8 || y > b.bottom + 8) return null;
+  if (x < b.left - 14 || x > b.right + 14 || y < b.top - 14 || y > b.bottom + 14) return null;
   return wr;
 }
 function rangeText(range) {
@@ -569,7 +575,13 @@ function enableTapPick(target, doc, win, pageResolver, contextResolver) {
       const el = doc.elementFromPoint(x, y)?.closest('.pdf-page');
       if (el) { await ensureTextLayer(+el.dataset.page); wr = wordRangeAt(doc, x, y); }
     }
-    if (!wr) return false;
+    if (!wr) {
+      const pg = R?.pdf ? +(doc.elementFromPoint(x, y)?.closest('.pdf-page')?.dataset.page || 0) : 0;
+      const scanned = pg && (R.pageText?.[pg] || '').replace(/\s/g, '').length < 10;
+      navigator.vibrate?.(12);
+      typeWordSheet(pg || null, scanned);
+      return false;
+    }
     clearPick(); pick = { doc, win, anchor: wr, range: wr, extended: false };
     navigator.vibrate?.(12);
     finishPick(); return true;
@@ -614,12 +626,22 @@ function applyPickMode() {
   R?.frameDoc?.documentElement.classList.toggle('padhai-pick', !!S.pickMode);
   clearPick(); hideSelBar();
 }
+// Selection bar buttons (＋ Word, ＋ Question, Meaning, Ask AI, Copy, ✕)
+$$('#selBar button').forEach(b => {
+  b.addEventListener('pointerdown', e => e.preventDefault());   // keeps the text selected while tapping
+  b.addEventListener('click', () => selAction(b.dataset.act));
+});
 async function selAction(act) {
   if (!lastSel || !R) return;
   const s = lastSel;
   if (act === 'clear') { clearPick(); hideSelBar(); window.getSelection()?.removeAllRanges(); return; }
   if (act === 'copy') return copyText(s.text);
-  if (act === 'word') { await addNote({ kind: 'word', text: s.text, page: s.page, context: s.context }); clearPick(); hideSelBar(); return toast('Saved to Notebook → Words'); }
+  if (act === 'word') {
+    const n = await addNote({ kind: 'word', text: s.text, page: s.page, context: s.context });
+    clearPick(); hideSelBar(); toast(`Saved “${n.text.slice(0, 30)}” · finding meaning…`, 8000);
+    fillMeaning(n).then(ok => toast(ok ? `“${n.text.slice(0, 30)}” saved with meaning ✓` : `“${n.text.slice(0, 30)}” saved — meaning not found, add it in Notebook`, 3500));
+    return;
+  }
   if (act === 'question') return askQuestionSheet(s);
   if (act === 'meaning') return showMeaning(s);
   if (act === 'ai') return askAI({ question: `Explain this in simple terms: "${s.text}"`, selection: s.text, context: s.context, page: s.page, item: R.item });
@@ -919,12 +941,12 @@ function updateNoteCount() {
 
 function noteCard(n, opts = {}) {
   const src = n.itemTitle ? `${esc(n.itemTitle)}${n.page ? ' · p.' + n.page : ''}` : '';
-  return `<li class="note" data-id="${n.id}">
+  return `<li class="note${n.pending ? ' pending' : ''}" data-id="${n.id}">
     <div class="kind">${n.kind}${n.answer ? '' : n.kind !== 'note' ? ' · unanswered' : ''}</div>
     ${n.quote ? `<div class="quote small">${esc(n.quote.slice(0, 200))}</div>` : ''}
     <div class="text" contenteditable="plaintext-only" spellcheck="false" data-edit="${n.id}">${esc(n.text)}</div>
     ${src && !opts.hideSrc ? `<div class="src" data-open="${n.itemId}" data-page="${n.page || ''}">${src}</div>` : ''}
-    <textarea data-ans="${n.id}" placeholder="${n.kind === 'word' ? 'Meaning…' : n.kind === 'note' ? 'Note…' : 'Answer…'}">${esc(n.answer)}</textarea>
+    <textarea data-ans="${n.id}" placeholder="${n.pending ? 'Finding meaning…' : n.kind === 'word' ? 'Meaning… (or tap Meaning)' : n.kind === 'note' ? 'Note…' : 'Answer…'}">${esc(n.answer)}</textarea>
     <div class="actions">
       ${n.kind === 'word' ? `<button data-a="meaning">Meaning</button>` : ''}
       ${n.kind !== 'note' ? `<button data-a="ai">Ask AI</button>` : ''}
@@ -970,6 +992,7 @@ function renderNotebook() {
   $('#notesEmpty').classList.toggle('hidden', list.length > 0);
   wireNotes($('#noteList'));
 }
+wireQuickAdd('#qaInput', '#qaBtn');
 $$('#noteFilters .chip').forEach(c => c.onclick = () => {
   noteFilter = c.dataset.f; $$('#noteFilters .chip').forEach(x => x.classList.toggle('active', x === c)); renderNotebook();
 });
@@ -980,11 +1003,13 @@ $('#readerNotes').onclick = () => {
   const mine = NOTES.filter(n => n.itemId === R.item.id).sort((a, b) => (a.page || 0) - (b.page || 0) || a.created - b.created);
   const body = openSheet(`
     <h3>Notes for this document</h3>
+    <div class="quickadd"><textarea id="rqaInput" rows="1" enterkeyhint="done" placeholder="Add a word — meaning added automatically"></textarea><button class="btn primary" id="rqaBtn">Add</button></div>
     <label class="f">Your notes / case answers (autosaves)</label>
     <textarea id="docNotes" style="min-height:140px" placeholder="Write your answer to the case, key takeaways, frameworks…">${esc(R.item.notes || '')}</textarea>
     <div class="actions"><button class="btn" id="newQ">＋ Question</button><button class="btn" id="newN">＋ Note${R.item.type === 'pdf' ? ' on this page' : ''}</button></div>
     <ul class="note-list" style="margin-top:14px">${mine.map(n => noteCard(n, { hideSrc: false })).join('') || '<p class="muted">Nothing saved yet. Select text while reading to save words or questions.</p>'}</ul>`);
   $('#docNotes').oninput = debounce(async (e) => { R.item.notes = e.target.value; await saveProgress(); }, 500);
+  wireQuickAdd('#rqaInput', '#rqaBtn', () => ({ page: R.curPage || null, context: R.curPage ? (R.pageText?.[R.curPage] || '').slice(0, 1500) : '' }), () => $('#readerNotes').click());
   $('#newQ').onclick = () => askQuestionSheet({ text: '', page: R.curPage || null, context: R.curPage ? R.pageText?.[R.curPage]?.slice(0, 1500) : '' });
   $('#newN').onclick = async () => {
     const t = prompt('Note:'); if (!t) return;
@@ -994,31 +1019,137 @@ $('#readerNotes').onclick = () => {
 };
 
 /* ---------------- 10. MEANING + AI ---------------- */
-// Free dictionary API (no key needed) for single words; falls back to Google.
+// Gemini call with automatic fallback if Google retires a model name
+async function gemini(prompt) {
+  if (!S.aiKey) throw new Error('No Gemini key — add one in Settings');
+  const models = [...new Set([(S.aiModel || '').trim(), 'gemini-flash-latest', 'gemini-2.5-flash', 'gemini-2.0-flash'].filter(Boolean))];
+  let last = '';
+  for (const model of models) {
+    let r, data;
+    try {
+      r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': S.aiKey },
+        body: JSON.stringify({ contents: [{ parts: [{ text: prompt }] }] }),
+      });
+      data = await r.json().catch(() => ({}));
+    } catch { throw new Error(navigator.onLine ? 'Could not reach Google AI' : 'You are offline'); }
+    if (r.ok) {
+      if (model !== S.aiModel) { S.aiModel = model; saveSettings(); }
+      return data.candidates?.[0]?.content?.parts?.map(p => p.text).join('') || '';
+    }
+    last = data.error?.message || 'HTTP ' + r.status;
+    if (r.status !== 404 && !/not found|not supported|deprecated/i.test(last)) break;   // key/quota problems: other models won't help
+  }
+  if (/API key not valid|API_KEY_INVALID|invalid api key/i.test(last)) throw new Error('Key not valid — copy it again from aistudio.google.com/apikey');
+  if (/quota|rate|exhausted/i.test(last)) throw new Error('Free AI limit reached for now — try again in a minute');
+  throw new Error(last);
+}
+
+// Meaning of a word/term: AI first when it has the page text (meaning *as used in your book*),
+// otherwise free dictionary → Wiktionary → AI.
+async function lookupMeaning(term, context) {
+  const t = term.trim().slice(0, 120), clean = t.replace(/[^\p{L}\p{N}\s'’-]/gu, '').trim();
+  const short = clean && clean.split(/\s+/).length <= 3;
+  const ai = async () => {
+    const a = await gemini(`Explain the meaning of "${t}" for an MBA student in 1–2 simple sentences, then one short example starting with "e.g.".` +
+      (context ? ` It appears in this text, so give the meaning that fits it:\n<<<${context.slice(0, 900)}>>>` : '') + ` No preamble, no markdown.`);
+    return a.trim() ? { text: a.trim(), source: 'AI' } : null;
+  };
+  if (S.aiKey && context) { try { const r = await ai(); if (r) return r; } catch {} }
+  if (short) {
+    try {
+      const r = await fetch('https://api.dictionaryapi.dev/api/v2/entries/en/' + encodeURIComponent(clean.toLowerCase()));
+      if (r.ok) {
+        const d = await r.json();
+        const text = d[0].meanings.slice(0, 2).map(m => `(${m.partOfSpeech}) ${m.definitions[0].definition}${m.definitions[0].example ? '\ne.g. ' + m.definitions[0].example : ''}`).join('\n');
+        if (text) return { text, source: 'Dictionary' };
+      }
+    } catch {}
+    try {
+      const r = await fetch('https://en.wiktionary.org/api/rest_v1/page/definition/' + encodeURIComponent(clean.replace(/\s+/g, '_')));
+      if (r.ok) {
+        const d = await r.json(), strip = (h) => new DOMParser().parseFromString(h || '', 'text/html').body.textContent.trim();
+        const text = (d.en || []).slice(0, 2).map(e => `(${e.partOfSpeech.toLowerCase()}) ${strip(e.definitions.find(x => strip(x.definition))?.definition)}`).filter(x => x.length > 12).join('\n');
+        if (text) return { text, source: 'Wiktionary' };
+      }
+    } catch {}
+  }
+  if (S.aiKey && !context) { try { return await ai(); } catch {} }
+  return null;
+}
+
+// Fill a saved word's meaning in the background
+async function fillMeaning(n) {
+  n.pending = true; refreshNoteViews();
+  const r = await lookupMeaning(n.text, n.context);
+  delete n.pending;
+  if (r && !n.answer) { n.answer = r.text; n.meaningSrc = r.source; }
+  await DB.put('notes', n); refreshNoteViews();
+  return !!r;
+}
+function refreshNoteViews() {
+  if (currentScreen === 'notebook' && !R) renderNotebook();
+  updateNoteCount();
+}
+
+// Add one or many words: one per line, or "word - meaning" / "word: meaning"
+async function quickAddWords(raw, extra = {}) {
+  const lines = raw.split(/\n+/).map(l => l.trim()).filter(Boolean).slice(0, 60);
+  const added = [];
+  for (const line of lines) {
+    const m = line.match(/^(.{1,80}?)\s*(?:\s[-–—]\s|:\s|=\s|\t)\s*(.+)$/);
+    const text = (m ? m[1] : line).replace(/^[-•*\d.)\s]+/, '').trim(), given = m ? m[2].trim() : '';
+    if (!text) continue;
+    added.push(await addNote(Object.assign({ kind: 'word', text, answer: given }, extra)));
+  }
+  refreshNoteViews();
+  const todo = added.filter(n => !n.answer);          // look up missing meanings, 3 at a time
+  for (let k = 0; k < todo.length; k += 3) await Promise.all(todo.slice(k, k + 3).map(fillMeaning));
+  return added;
+}
+function wireQuickAdd(inputSel, btnSel, extraFn, after) {
+  const input = $(inputSel), btn = $(btnSel);
+  const grow = () => { input.style.height = 'auto'; input.style.height = Math.min(160, input.scrollHeight) + 'px'; };
+  const go = async () => {
+    const v = input.value.trim(); if (!v) return input.focus();
+    input.value = ''; grow();
+    const ctx = extraFn ? extraFn() : {};
+    const extra = R ? { itemId: R.item.id, itemTitle: R.item.title, ...ctx } : ctx;
+    const p = quickAddWords(v, extra);
+    toast(v.includes('\n') ? 'Adding words… meanings coming in' : 'Added · finding meaning…', 2500);
+    if (after) setTimeout(after, 150);
+    await p;
+  };
+  btn.onclick = go;
+  input.oninput = grow;
+  input.onkeydown = (e) => { if (e.key === 'Enter' && !e.shiftKey && !input.value.includes('\n')) { e.preventDefault(); go(); } };
+}
+
+// Long-press found no selectable text (scanned page, image) → type the word instead
+function typeWordSheet(page, scanned) {
+  openSheet(`<h3>Add a word</h3>
+    <p class="muted small">${scanned ? "This page is a scanned image, so there's no text to pick. Type the word and Padhai will find the meaning:" : "Couldn't find a word exactly there. Type it instead:"}</p>
+    <div class="quickadd"><textarea id="twInput" rows="1" enterkeyhint="done" placeholder="word or term"></textarea><button class="btn primary" id="twBtn">Add</button></div>`);
+  wireQuickAdd('#twInput', '#twBtn', () => ({ page, context: page && !scanned ? (R.pageText?.[page] || '').slice(0, 1500) : '' }), closeSheet);
+  setTimeout(() => $('#twInput')?.focus(), 80);
+}
+
 async function showMeaning(s) {
-  const word = s.text.trim().split(/\s+/).length <= 3 ? s.text.trim().replace(/[^\p{L}\p{N}\s'-]/gu, '') : '';
-  const body = openSheet(`<h3>${esc(word || 'Meaning')}</h3><div class="answer" id="mAns">Looking up…</div>
+  const term = s.text.trim().slice(0, 200);
+  const body = openSheet(`<h3>${esc(term.slice(0, 60))}</h3><div class="answer" id="mAns">Looking up…</div>
     <div class="actions">
       <button class="btn" id="mGoogle">Search Google</button>
       <button class="btn primary" id="mSave">${s.noteId ? 'Save as answer' : 'Save word + meaning'}</button>
     </div>`);
-  let meaning = '';
-  $('#mGoogle').onclick = () => window.open('https://www.google.com/search?q=' + encodeURIComponent((word || s.text.slice(0, 100)) + ' meaning'), '_blank');
-  if (!word) { $('#mAns').textContent = 'Dictionary works for single words. Use "Ask AI" for phrases or sentences.'; }
-  else {
-    try {
-      const r = await fetch('https://api.dictionaryapi.dev/api/v2/entries/en/' + encodeURIComponent(word.toLowerCase()));
-      if (!r.ok) throw new Error('not found');
-      const data = await r.json();
-      meaning = data[0].meanings.slice(0, 3).map(m =>
-        `(${m.partOfSpeech}) ${m.definitions[0].definition}${m.definitions[0].example ? '\n   e.g. ' + m.definitions[0].example : ''}`).join('\n\n');
-      $('#mAns').textContent = meaning;
-    } catch { $('#mAns').textContent = navigator.onLine ? 'Not in the dictionary — it may be a term or name. Try "Ask AI" or Google.' : 'You are offline.'; }
-  }
+  let meaning = '', src = '';
+  $('#mGoogle').onclick = () => window.open('https://www.google.com/search?q=' + encodeURIComponent(term.slice(0, 100) + ' meaning'), '_blank');
+  const r = await lookupMeaning(term, s.context);
+  if (r) { meaning = r.text; src = r.source; $('#mAns', body).textContent = meaning + `\n\n— ${src}`; }
+  else $('#mAns', body).textContent = !navigator.onLine ? 'You are offline.' : S.aiKey ? 'No meaning found. Try Google.' : 'Not in the free dictionaries. Add a free Gemini key in Settings to get meanings of any term.';
   $('#mSave').onclick = async () => {
-    if (s.noteId) { const n = NOTES.find(x => x.id === s.noteId); n.answer = meaning || n.answer; await DB.put('notes', n); }
-    else await addNote({ kind: 'word', text: word || s.text, answer: meaning, page: s.page, context: s.context });
-    closeSheet(); toast('Saved'); if (!R) renderNotebook();
+    if (s.noteId) { const n = NOTES.find(x => x.id === s.noteId); n.answer = meaning || n.answer; n.meaningSrc = src; await DB.put('notes', n); }
+    else await addNote({ kind: 'word', text: term, answer: meaning, meaningSrc: src, page: s.page, context: s.context });
+    closeSheet(); toast('Saved'); refreshNoteViews();
   };
 }
 
@@ -1046,17 +1177,8 @@ async function askAI(q) {
     <div class="answer" id="aiAns">Thinking…</div>
     <div class="actions"><button class="btn" id="aiCopy">Copy</button><button class="btn primary" id="aiSave">${q.noteId ? 'Save as answer' : 'Save Q&A'}</button></div>`);
   let answer = '';
-  try {
-    const model = (S.aiModel || 'gemini-2.5-flash').trim();
-    const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
-      method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': S.aiKey },
-      body: JSON.stringify({ contents: [{ parts: [{ text: prompt }] }] }),
-    });
-    const data = await r.json();
-    if (!r.ok) throw new Error(data.error?.message || r.status);
-    answer = data.candidates?.[0]?.content?.parts?.map(p => p.text).join('') || '(empty answer)';
-    $('#aiAns', body).textContent = answer;
-  } catch (e) { $('#aiAns', body).textContent = 'AI error: ' + e.message + '\n\nCheck your key / model name in Settings, or your internet.'; }
+  try { answer = (await gemini(prompt)) || '(empty answer)'; $('#aiAns', body).textContent = answer; }
+  catch (e) { $('#aiAns', body).textContent = 'AI error: ' + e.message; }
   $('#aiCopy', body).onclick = () => copyText(answer);
   $('#aiSave', body).onclick = async () => {
     if (q.noteId) { const n = NOTES.find(x => x.id === q.noteId); n.answer = answer; await DB.put('notes', n); }
@@ -1077,8 +1199,17 @@ function initSettingsUI() {
   $('#themeSelect').value = S.theme; $('#themeSelect').onchange = e => setTheme(e.target.value);
   $('#goalMin').value = S.goalMin; $('#goalMin').onchange = e => { S.goalMin = Math.max(5, +e.target.value || 30); saveSettings(); renderToday(); };
   $('#pdfInvert').checked = S.pdfInvert; $('#pdfInvert').onchange = e => { S.pdfInvert = e.target.checked; saveSettings(); setTheme(S.theme); };
-  $('#aiKey').value = S.aiKey; $('#aiKey').onchange = e => { S.aiKey = e.target.value.trim(); saveSettings(); toast('Saved'); };
-  $('#aiModel').value = S.aiModel; $('#aiModel').onchange = e => { S.aiModel = e.target.value.trim(); saveSettings(); };
+  // saves on every keystroke/paste (no need to tap elsewhere), so an app reload can't lose it
+  const keyStatus = () => $('#aiStatus').textContent = S.aiKey ? `✓ Saved on this phone (…${S.aiKey.slice(-4)})` : 'No key saved';
+  $('#aiKey').value = S.aiKey; keyStatus();
+  $('#aiKey').oninput = e => { S.aiKey = e.target.value.replace(/\s+/g, ''); saveSettings(); keyStatus(); };
+  $('#aiTest').onclick = async () => {
+    if (!S.aiKey) return toast('Paste a key first');
+    $('#aiStatus').textContent = 'Testing…';
+    try { const a = await gemini('Reply with just the word: OK'); $('#aiStatus').textContent = `✓ Works (${S.aiModel}) — ${a.trim().slice(0, 20)}`; }
+    catch (e) { $('#aiStatus').textContent = '✗ ' + e.message; }
+  };
+  $('#aiModel').value = S.aiModel; $('#aiModel').oninput = e => { S.aiModel = e.target.value.trim(); saveSettings(); };
   $('#cleanCat').value = S.cleanCat; $('#cleanCat').onchange = e => { S.cleanCat = e.target.value.trim(); saveSettings(); };
   $('#cleanDays').value = S.cleanDays; $('#cleanDays').onchange = e => { S.cleanDays = e.target.value; saveSettings(); autoClean(); };
   $('#persistBtn').onclick = () => requestPersist(true);
