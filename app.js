@@ -150,7 +150,7 @@ function renderLibrary() {
       <div class="hero on-panel" data-id="${last.id}">
         <div class="cover">${coverInner(last)}</div>
         <div>
-          <h2><span class="hl" style="--p:${last.progress}%">${esc(last.title)}</span></h2>
+          <h2><span class="hl" style="--p:${last.progress >= 3 ? last.progress : 0}%">${esc(last.title)}</span></h2>
           <p>${started ? posLabel(last) : 'Not started yet'}</p>
           ${tl ? `<p>About ${fmtDur(tl)} left at your pace</p>` : ''}
           <button class="resume">${started ? 'Resume reading' : 'Start reading'}</button>
@@ -173,7 +173,7 @@ function renderLibrary() {
     return `<li class="book ${i.fileGone && !i.cloud ? 'dim' : ''}" data-id="${i.id}">
       <div class="cover">${coverInner(i)}</div>
       <button class="more" data-more="${i.id}" aria-label="Options for ${esc(i.title)}">⋯</button>
-      <h3><span class="hl" style="--p:${p}%">${esc(i.title)}</span></h3>
+      <h3><span class="hl" style="--p:${p >= 3 ? p : 0}%">${esc(i.title)}</span></h3>
       <div class="meta">${meta}</div>
     </li>`;
   }).join('');
@@ -693,6 +693,7 @@ async function selAction(act) {
   const s = lastSel;
   if (act === 'clear') { clearPick(); hideSelBar(); window.getSelection()?.removeAllRanges(); return; }
   if (act === 'copy') return copyText(s.text);
+  if (act === 'say') return speak(s.text);
   if (act === 'word') {
     const n = await addNote({ kind: 'word', text: s.text, page: s.page, context: s.context });
     clearPick(); hideSelBar(); toast(`Saved “${n.text.slice(0, 30)}” · finding meaning…`, 8000);
@@ -1001,11 +1002,12 @@ function noteCard(n, opts = {}) {
   return `<li class="note${n.pending ? ' pending' : ''}" data-id="${n.id}">
     <div class="kind ${n.kind}">${{ word: 'Word', question: 'Question', note: 'Note' }[n.kind]}${n.answer || n.kind === 'note' ? '' : ', no answer yet'}${n.meaningSrc ? `, meaning from ${n.meaningSrc}` : ''}</div>
     ${n.quote ? `<div class="quote small">${esc(n.quote.slice(0, 200))}</div>` : ''}
-    <div class="text" contenteditable="plaintext-only" spellcheck="false" data-edit="${n.id}">${esc(n.text)}</div>
+    <div class="wordrow"><div class="text" contenteditable="plaintext-only" spellcheck="false" data-edit="${n.id}">${esc(n.text)}</div>${n.kind === 'word' ? `<button class="icon-btn say" data-a="say" aria-label="Hear ${esc(n.text)}">${SPEAK_SVG}</button>` : ''}</div>
+    ${n.phonetic ? `<div class="phon">${esc(n.phonetic)}</div>` : ''}
     ${src && !opts.hideSrc ? `<div class="src" data-open="${n.itemId}" data-page="${n.page || ''}">${src}</div>` : ''}
     <textarea data-ans="${n.id}" placeholder="${n.pending ? 'Finding meaning…' : n.kind === 'word' ? 'Meaning… (or tap Meaning)' : n.kind === 'note' ? 'Note…' : 'Answer…'}">${esc(n.answer)}</textarea>
     <div class="actions">
-      ${n.kind === 'word' ? `<button data-a="meaning">Meaning</button>` : ''}
+      ${n.kind === 'word' ? `<button data-a="meaning">${n.answer ? 'Other meanings' : 'Find meaning'}</button>` : ''}
       ${n.kind !== 'note' ? `<button data-a="ai">Ask AI</button>` : ''}
       <button data-a="copy">Copy</button>
       <button data-a="del">Delete</button>
@@ -1026,7 +1028,8 @@ function wireNotes(container) {
       const a = b.dataset.a;
       if (a === 'copy') copyText(n.text + (n.answer ? '\n\n' + n.answer : ''));
       if (a === 'del') { if (!confirm('Delete this?')) return; await DB.del('notes', n.id); window.Sync?.tombstone('notes', n.id); NOTES = NOTES.filter(x => x !== n); li.remove(); updateNoteCount(); }
-      if (a === 'meaning') showMeaning({ text: n.text, noteId: n.id });
+      if (a === 'meaning') showMeaning({ text: n.text, noteId: n.id, context: n.context });
+      if (a === 'say') speak(n.text);
       if (a === 'ai') askAI({ question: n.kind === 'word' ? `Explain "${n.text}" in simple terms with an example.` : n.text, selection: n.quote || '', context: n.context, page: n.page, item: ITEMS.find(i => i.id === n.itemId), noteId: n.id });
     });
     const src = $('[data-open]', li);
@@ -1139,52 +1142,87 @@ async function gemini(prompt, { timeoutMs = 25000 } = {}) {
   throw new Error(last);
 }
 
-// Meaning of a word/term: AI first when it has the page text (meaning *as used in your book*),
-// otherwise free dictionary → Wiktionary → AI.
-async function lookupMeaning(term, context) {
-  const t = term.trim().slice(0, 120), clean = t.replace(/[^\p{L}\p{N}\s'’-]/gu, '').trim();
-  const short = clean && clean.split(/\s+/).length <= 3;
-  const ai = async () => {
-    const a = await gemini(`Explain the meaning of "${t}" for an MBA student in 1–2 simple sentences, then one short example starting with "e.g.".` +
-      (context ? ` It appears in this text, so give the meaning that fits it:\n<<<${context.slice(0, 900)}>>>` : '') + ` No preamble, no markdown.`);
-    return a.trim() ? { text: a.trim(), source: 'AI' } : null;
-  };
-  if (S.aiKey && context) { try { const r = await ai(); if (r) return r; } catch {} }
-  if (short) {
-    try {
-      const r = await fetch('https://api.dictionaryapi.dev/api/v2/entries/en/' + encodeURIComponent(clean.toLowerCase()));
-      if (r.ok) {
-        const d = await r.json();
-        const text = d[0].meanings.slice(0, 2).map(m => `(${m.partOfSpeech}) ${m.definitions[0].definition}${m.definitions[0].example ? '\ne.g. ' + m.definitions[0].example : ''}`).join('\n');
-        if (text) return { text, source: 'Dictionary' };
-      }
-    } catch {}
-    try {
-      const r = await fetch('https://en.wiktionary.org/api/rest_v1/page/definition/' + encodeURIComponent(clean.replace(/\s+/g, '_')));
-      if (r.ok) {
-        const d = await r.json(), strip = (h) => new DOMParser().parseFromString(h || '', 'text/html').body.textContent.trim();
-        const text = (d.en || []).slice(0, 2).map(e => `(${e.partOfSpeech.toLowerCase()}) ${strip(e.definitions.find(x => strip(x.definition))?.definition)}`).filter(x => x.length > 12).join('\n');
-        if (text) return { text, source: 'Wiktionary' };
-      }
-    } catch {}
-  }
-  if (S.aiKey && !context) { try { return await ai(); } catch {} }
-  return null;
+// Tidy a picked/typed term: join words split across PDF lines ("manage- ment"), drop stray punctuation/quotes
+function cleanTerm(t) {
+  return t.replace(/(\p{L})-\s+(\p{L})/gu, '$1$2').replace(/\s+/g, ' ')
+    .replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N})]+$/gu, '').trim().slice(0, 120);
 }
 
-// Fill a saved word's meaning in the background
+// All the meanings we can find for a term. Returns { best, options[], phonetic, audio }.
+//  • With a Gemini key: AI first — it sees the page text, so it picks the sense that fits your book
+//    (without page text it uses the business/management sense).
+//  • Dictionary / Wiktionary give several senses, so you can pick the right one if the first is off.
+async function lookupMeaning(term, context, { aiOnly = false } = {}) {
+  const t = cleanTerm(term), short = t && t.split(/\s+/).length <= 3;
+  const out = { term: t, options: [], phonetic: '', audio: '' };
+  const tasks = [];
+  if (S.aiKey) tasks.push((async () => {
+    const a = await gemini(`Meaning of the term "${t}" for an MBA student.` +
+      (context ? ` It appears in this passage — explain ONLY the sense used here:\n<<<${context.slice(0, 900)}>>>\n` : ` Give the sense used in business/management; if the everyday meaning differs, add it in one short line.`) +
+      ` Reply in at most 2 short sentences, then one example starting with "e.g.". Plain text, no preamble, don't repeat the term as a heading.`);
+    if (a.trim()) out.options.unshift({ text: a.trim(), source: context ? 'AI, using the page' : 'AI' });
+  })().catch(() => {}));
+  if (short && !aiOnly) {
+    tasks.push((async () => {
+      const r = await fetch('https://api.dictionaryapi.dev/api/v2/entries/en/' + encodeURIComponent(t.toLowerCase()));
+      if (!r.ok) return;
+      const d = await r.json();
+      for (const e of d) {
+        out.phonetic ||= e.phonetic || e.phonetics?.find(p => p.text)?.text || '';
+        out.audio ||= e.phonetics?.find(p => p.audio)?.audio || '';
+        for (const m of e.meanings) for (const def of m.definitions.slice(0, 2)) {
+          if (out.options.filter(o => o.source === 'Dictionary').length >= 5) break;
+          out.options.push({ text: `(${m.partOfSpeech}) ${def.definition}${def.example ? '\ne.g. ' + def.example : ''}`, source: 'Dictionary' });
+        }
+      }
+    })().catch(() => {}));
+    tasks.push((async () => {
+      const r = await fetch('https://en.wiktionary.org/api/rest_v1/page/definition/' + encodeURIComponent(t.replace(/\s+/g, '_')));
+      if (!r.ok) return;
+      const d = await r.json(), strip = (h) => new DOMParser().parseFromString(h || '', 'text/html').body.textContent.trim();
+      for (const e of (d.en || []).slice(0, 3)) {
+        const def = strip(e.definitions.find(x => strip(x.definition))?.definition);
+        if (def.length > 8) out.options.push({ text: `(${e.partOfSpeech.toLowerCase()}) ${def}`, source: 'Wiktionary' });
+      }
+    })().catch(() => {}));
+  }
+  await Promise.all(tasks);
+  // AI first, then dictionary, then Wiktionary; drop near-duplicates
+  const rank = { 'AI, using the page': 0, AI: 0, Dictionary: 1, Wiktionary: 2 }, seen = new Set();
+  out.options = out.options.sort((a, b) => rank[a.source] - rank[b.source])
+    .filter(o => { const k = o.text.toLowerCase().replace(/\W+/g, '').slice(0, 60); if (seen.has(k)) return false; seen.add(k); return true; });
+  out.best = out.options[0] || null;
+  return out;
+}
+
+// Fill a saved word's meaning in the background (best guess; tap "Meanings" on the card to pick another)
 async function fillMeaning(n) {
   n.pending = true; refreshNoteViews();
+  const t = cleanTerm(n.text); if (t && t !== n.text) n.text = t;
   const r = await lookupMeaning(n.text, n.context);
   delete n.pending;
-  if (r && !n.answer) { n.answer = r.text; n.meaningSrc = r.source; }
+  if (r.best && !n.answer) { n.answer = r.best.text; n.meaningSrc = r.best.source; }
+  if (r.phonetic) n.phonetic = r.phonetic;
   await DB.put('notes', n); refreshNoteViews();
-  return !!r;
+  return !!r.best;
 }
 function refreshNoteViews() {
   if (currentScreen === 'notebook' && !R) renderNotebook();
   updateNoteCount();
 }
+
+/* ---- pronunciation: the phone's own text-to-speech (free, works offline) ---- */
+function speak(text) {
+  if (!('speechSynthesis' in window)) return toast("This browser can't speak words");
+  const u = new SpeechSynthesisUtterance(cleanTerm(text).slice(0, 200));
+  const lang = S.voice || 'en-IN';
+  const v = speechSynthesis.getVoices().filter(v => v.lang.replace('_', '-').startsWith(lang));
+  if (v.length) u.voice = v.find(x => x.localService) || v[0];
+  u.lang = lang; u.rate = 0.9;
+  speechSynthesis.cancel(); speechSynthesis.speak(u);
+}
+window.speechSynthesis?.getVoices();                      // warm up the voice list (Chrome loads it lazily)
+const SPEAK_SVG = '<svg class="i" viewBox="0 0 24 24"><path d="M4 9.5h3.5L12 6v12l-4.5-3.5H4z"/><path d="M15.5 9a4 4 0 0 1 0 6M18 6.5a7.5 7.5 0 0 1 0 11"/></svg>';
 
 // Add one or many words: one per line, or "word - meaning" / "word: meaning"
 async function quickAddWords(raw, extra = {}) {
@@ -1228,23 +1266,29 @@ function typeWordSheet(page, scanned) {
   setTimeout(() => $('#twInput')?.focus(), 80);
 }
 
+// Meanings sheet: every meaning found, tap the one that fits to save it. 🔊 to hear the word.
 async function showMeaning(s) {
-  const term = s.text.trim().slice(0, 200);
-  const body = openSheet(`<h3>${esc(term.slice(0, 60))}</h3><div class="answer" id="mAns">Looking up…</div>
-    <div class="actions">
-      <button class="btn" id="mGoogle">Search Google</button>
-      <button class="btn primary" id="mSave">${s.noteId ? 'Save as answer' : 'Save word + meaning'}</button>
-    </div>`);
-  let meaning = '', src = '';
+  const term = cleanTerm(s.text);
+  const body = openSheet(`<h3 class="mhead"><span>${esc(term.slice(0, 60))}</span><button class="icon-btn say" aria-label="Hear it">${SPEAK_SVG}</button></h3>
+    <p class="muted small" id="mPhon"></p>
+    <div id="mList"><p class="muted">Looking up…</p></div>
+    <div class="actions"><button class="btn" id="mGoogle">Search Google</button></div>`);
+  $('.say', body).onclick = () => speak(term);
   $('#mGoogle').onclick = () => window.open('https://www.google.com/search?q=' + encodeURIComponent(term.slice(0, 100) + ' meaning'), '_blank');
   const r = await lookupMeaning(term, s.context);
-  if (r) { meaning = r.text; src = r.source; $('#mAns', body).textContent = meaning + `\n\n— ${src}`; }
-  else $('#mAns', body).textContent = !navigator.onLine ? 'You are offline.' : S.aiKey ? 'No meaning found. Try Google.' : 'Not in the free dictionaries. Add a free Gemini key in Settings to get meanings of any term.';
-  $('#mSave').onclick = async () => {
-    if (s.noteId) { const n = NOTES.find(x => x.id === s.noteId); n.answer = meaning || n.answer; n.meaningSrc = src; await DB.put('notes', n); }
-    else await addNote({ kind: 'word', text: term, answer: meaning, meaningSrc: src, page: s.page, context: s.context });
+  if (r.phonetic) $('#mPhon', body).textContent = r.phonetic;
+  if (!r.options.length) {
+    $('#mList', body).innerHTML = `<p class="muted">${!navigator.onLine ? 'You are offline.' : S.aiKey ? 'No meaning found. Try Google, or type your own in the Notebook.' : 'Not in the free dictionaries. Add your Gemini key in Settings to get meanings of any term.'}</p>`;
+    return;
+  }
+  $('#mList', body).innerHTML = `<p class="muted small">${r.options.length > 1 ? 'Tap the meaning that fits to save it.' : 'Tap to save it.'}</p>
+    <ul class="meanings">${r.options.map((o, k) => `<li data-k="${k}"><div>${esc(o.text)}</div><span class="src">${esc(o.source)}</span></li>`).join('')}</ul>`;
+  $$('.meanings li', body).forEach(li => li.onclick = async () => {
+    const o = r.options[+li.dataset.k];
+    if (s.noteId) { const n = NOTES.find(x => x.id === s.noteId); n.answer = o.text; n.meaningSrc = o.source; if (r.phonetic) n.phonetic = r.phonetic; await DB.put('notes', n); }
+    else await addNote({ kind: 'word', text: term, answer: o.text, meaningSrc: o.source, phonetic: r.phonetic, page: s.page, context: s.context });
     closeSheet(); toast('Saved'); refreshNoteViews();
-  };
+  });
 }
 
 // AI: Gemini (if key set) answers inside the app. Otherwise open Claude with the question pre-filled.
@@ -1298,12 +1342,15 @@ function setTheme(t) {
 }
 function initSettingsUI() {
   $('#themeSelect').value = S.theme; $('#themeSelect').onchange = e => setTheme(e.target.value);
+  $('#voiceSel').value = S.voice || 'en-IN'; $('#voiceSel').onchange = e => { S.voice = e.target.value; saveSettings(); speak('pronunciation'); };
   $('#userName').value = S.userName || ''; $('#userName').oninput = e => { S.userName = e.target.value.trim(); saveSettings(); };
   $('#goalMin').value = S.goalMin; $('#goalMin').onchange = e => { S.goalMin = Math.max(5, +e.target.value || 30); saveSettings(); renderToday(); };
   $('#pdfInvert').checked = S.pdfInvert; $('#pdfInvert').onchange = e => { S.pdfInvert = e.target.checked; saveSettings(); setTheme(S.theme); };
   // saves on every keystroke/paste (no need to tap elsewhere), so an app reload can't lose it
   const keyStatus = () => $('#aiStatus').textContent = S.aiKey ? `✓ Saved on this phone (…${S.aiKey.slice(-4)})` : 'No key saved';
   $('#aiKey').value = S.aiKey; keyStatus();
+  ['copy', 'cut'].forEach(ev => $('#aiKey').addEventListener(ev, e => { if ($('#aiKey').classList.contains('masked')) e.preventDefault(); }));
+  $('#aiShow').onclick = () => { const m = $('#aiKey').classList.toggle('masked'); $('#aiShow').textContent = m ? 'Show' : 'Hide'; };
   $('#aiKey').oninput = e => { S.aiKey = e.target.value.replace(/\s+/g, ''); saveSettings(); keyStatus(); };
   $('#aiTest').onclick = async () => {
     if (!S.aiKey) return toast('Paste a key first');
@@ -1652,11 +1699,12 @@ $('#reviseBtn').onclick = () => {
     const n = deck[k];
     const body = openSheet(`<div class="flash">
       <div class="count">${k + 1} / ${deck.length} · ${n.kind}${n.itemTitle ? ' · ' + esc(n.itemTitle) : ''}</div>
-      <div class="front">${esc(n.text)}</div>
+      <div class="front">${esc(n.text)}${n.kind === 'word' ? ` <button class="icon-btn say" id="fSay" aria-label="Hear it">${SPEAK_SVG}</button>` : ''}</div>
       <div class="back hidden" id="fBack">${esc(n.answer)}</div>
       <div class="grow"></div>
       <div class="actions" id="fShowRow"><button class="btn primary" id="fShow">Show answer</button></div>
       <div class="actions hidden" id="fRate"><button class="btn" id="fAgain">Again</button><button class="btn primary" id="fGot">Got it ✓</button></div></div>`);
+    $('#fSay', body) && ($('#fSay', body).onclick = () => speak(n.text));
     $('#fShow', body).onclick = () => { $('#fBack').classList.remove('hidden'); $('#fShowRow').classList.add('hidden'); $('#fRate').classList.remove('hidden'); };
     const rate = async (ok) => {
       n.box = ok ? Math.min(5, (n.box || 0) + 1) : 0;

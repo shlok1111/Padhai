@@ -181,8 +181,16 @@ const Sync = {
     const dirty = NOTES.filter(n => (n.updatedAt || n.created || 0) > (n.syncedAt || 0));
     if (!dirty.length) return;
     const rows = dirty.map(n => { const t = n.updatedAt || n.created || Date.now(); return { id: n.id, data: strip(n), deleted: false, updated_at: new Date(t).toISOString() }; });
-    for (let k = 0; k < rows.length; k += 200) { const { error } = await this.sb.from('notes').upsert(rows.slice(k, k + 200)); if (error) throw error; }
-    for (const n of dirty) { n.syncedAt = n.updatedAt || n.created; await DB.put('notes', n, true); }
+    const failed = new Set();
+    for (let k = 0; k < rows.length; k += 200) {
+      const batch = rows.slice(k, k + 200);
+      const { error } = await this.sb.from('notes').upsert(batch);
+      if (!error) continue;
+      // one bad note shouldn't block the rest: retry one by one and skip only the broken one
+      for (const row of batch) { const r = await this.sb.from('notes').upsert(row); if (r.error) { failed.add(row.id); console.warn('note sync', row.id, r.error.message); } }
+    }
+    for (const n of dirty) { if (failed.has(n.id)) continue; n.syncedAt = n.updatedAt || n.created; await DB.put('notes', n, true); }
+    if (failed.size) toast(`${failed.size} note(s) couldn't sync and will retry`, 3500);
   },
   async pushItems() {
     for (const i of ITEMS.filter(x => x.cloud)) {
@@ -233,5 +241,13 @@ const Sync = {
     $('#sbOut').onclick = () => this.signOut();
   },
 };
-function strip(o) { const c = Object.assign({}, o); LOCAL_ONLY.forEach(k => delete c[k]); return c; }
+// Postgres can't store the "null" character (\u0000) or half emoji pairs, which some PDFs contain in their text
+const BAD_CHARS = /\u0000|[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g;
+function clean(v) {
+  if (typeof v === 'string') return v.replace(BAD_CHARS, '');
+  if (Array.isArray(v)) return v.map(clean);
+  if (v && typeof v === 'object') { const o = {}; for (const k in v) o[k] = clean(v[k]); return o; }
+  return v;
+}
+function strip(o) { const c = Object.assign({}, o); LOCAL_ONLY.forEach(k => delete c[k]); delete c.pending; return clean(c); }
 window.Sync = Sync;

@@ -93,6 +93,9 @@
           <option value="dark">Dark</option>
         </select>
       </label>
+      <label class="row">Pronunciation
+        <select id="voiceSel"><option value="en-IN">Indian English</option><option value="en-GB">British English</option><option value="en-US">American English</option></select>
+      </label>
       <label class="row">Your name <input id="userName" placeholder="for the greeting"></label>
       <label class="row">Daily reading goal (min) <input id="goalMin" type="number" min="5" step="5" placeholder="30"></label>
       <label class="row">Darken PDF pages in dark theme
@@ -111,7 +114,7 @@
       <h3>AI answers (optional)</h3>
       <p class="muted">Get a free key at <b>aistudio.google.com/apikey</b> → "Create API key" → copy, paste below. With a key, meanings and answers appear inside the app. Without one, "Ask AI" opens Claude instead.</p>
       <label class="f" style="display:block;margin:6px 0 4px">Gemini key</label>
-      <input id="aiKey" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="AIza…" style="width:100%;padding:10px 12px;border-radius:10px;border:1px solid var(--line);background:var(--bg);font-family:monospace">
+      <div class="keyrow"><input id="aiKey" class="masked" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="AIza…"><button class="btn" id="aiShow" type="button">Show</button></div>
       <div class="btnrow" style="margin-top:8px;align-items:center"><button class="btn" id="aiTest">Test key</button><span id="aiStatus" class="small muted"></span></div>
       <label class="row">Model <select id="aiModel"></select></label>
       <p class="muted small">Tap <b>Test key</b> to load the models your key can use. Auto switches to another model when one is busy.</p>
@@ -166,6 +169,7 @@
       <button data-act="question">＋ Question</button>
       <button data-act="meaning">Meaning</button>
       <button data-act="ai">Ask AI</button>
+      <button data-act="say">Hear</button>
       <button data-act="copy">Copy</button>
       <button data-act="clear" aria-label="Clear">✕</button>
     </div>
