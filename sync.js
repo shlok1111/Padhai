@@ -100,6 +100,7 @@ const Sync = {
       await this.pushTombstones();
       await this.pushNotes();
       await this.pushItems();
+      await this.syncStats();
       this.state.lastSync = Date.now(); this.save();
     } catch (e) { console.warn('sync', e); toast('Sync problem: ' + (e.message || e), 4000); }
     finally {
@@ -213,6 +214,32 @@ const Sync = {
       }
       await DB.put('items', i, true);
     }
+  },
+
+  // Reading time: each device uploads its own days; we download the other devices' days
+  async syncStats() {
+    const dirty = Object.keys(STATS.dirty || {});
+    if (dirty.length) {
+      const title = (id) => ITEMS.find(i => i.id === id)?.title || '';
+      const rows = dirty.map(k => ({
+        device_id: DEVICE.id, device_name: DEVICE.name, day: k, seconds: STATS.days[k] || 0,
+        by_item: clean(Object.fromEntries(Object.entries(STATS.items?.[k] || {}).map(([id, s]) => [id, { s, t: title(id) }]))),
+        updated_at: new Date().toISOString(),
+      }));
+      for (let k = 0; k < rows.length; k += 200) { const { error } = await this.sb.from('reading_days').upsert(rows.slice(k, k + 200)); if (error) throw error; }
+      dirty.forEach(k => delete STATS.dirty[k]); saveStats();
+    }
+    const since = new Date(Date.now() - 400 * 864e5).toISOString().slice(0, 10);
+    const { data, error } = await this.sb.from('reading_days').select('device_id,device_name,day,seconds,by_item').neq('device_id', DEVICE.id).gte('day', since).limit(5000);
+    if (error) throw error;
+    const next = {};
+    for (const r of data) {
+      const d = (next[r.device_id] ||= { name: r.device_name, days: {} });
+      d.name = r.device_name; d.days[r.day] = { s: r.seconds, items: r.by_item || {} };
+    }
+    REMOTE = next; localStorage.setItem(REMOTE_KEY, JSON.stringify(REMOTE));
+    if (!R && currentScreen === 'library') renderToday();
+    if (!R && currentScreen === 'progress') renderProgress();
   },
 
   // ---------- Settings card ----------

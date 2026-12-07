@@ -72,6 +72,9 @@
     </div>
   </main>
 
+  <!-- PROGRESS -->
+  <main id="screen-progress" class="screen"><div id="progressBody"></div></main>
+
   <!-- SETTINGS -->
   <main id="screen-settings" class="screen"><div id="settingsCols">
     <section class="card" id="syncCard"></section>
@@ -96,6 +99,7 @@
       <label class="row">Pronunciation
         <select id="voiceSel"><option value="en-IN">Indian English</option><option value="en-GB">British English</option><option value="en-US">American English</option></select>
       </label>
+      <label class="row">This device's name <input id="deviceName" placeholder="e.g. Phone"></label>
       <label class="row">Your name <input id="userName" placeholder="for the greeting"></label>
       <label class="row">Daily reading goal (min) <input id="goalMin" type="number" min="5" step="5" placeholder="30"></label>
       <label class="row">Darken PDF pages in dark theme
@@ -117,6 +121,7 @@
       <div class="keyrow"><input id="aiKey" class="masked" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="AIza…"><button class="btn" id="aiShow" type="button">Show</button></div>
       <div class="btnrow" style="margin-top:8px;align-items:center"><button class="btn" id="aiTest">Test key</button><span id="aiStatus" class="small muted"></span></div>
       <label class="row">Model <select id="aiModel"></select></label>
+      <button class="btn" id="shortenBtn" style="margin-top:4px">Shorten long saved meanings</button>
       <p class="muted small">Tap <b>Test key</b> to load the models your key can use. Auto switches to another model when one is busy.</p>
     </section>
 
@@ -140,6 +145,7 @@
     <div class="brand"><span class="hl">Padhai</span></div>
     <button data-screen="library" class="active"><span class="pip"></span><svg class="i" viewBox="0 0 24 24"><path d="M4 5.5A2.5 2.5 0 0 1 6.5 3H20v15H6.5A2.5 2.5 0 0 0 4 20.5z"/><path d="M4 20.5A2.5 2.5 0 0 0 6.5 23H20v-5"/><path d="M9 7h7"/></svg>Library</button>
     <button data-screen="notebook"><span class="pip"></span><svg class="i" viewBox="0 0 24 24"><path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M14 3v6h6"/><path d="M8 13h8M8 17h5"/></svg>Notebook</button>
+    <button data-screen="progress"><span class="pip"></span><svg class="i" viewBox="0 0 24 24"><path d="M4 20h16"/><path d="M7 16v-5M12 16V6M17 16v-8"/></svg>Progress</button>
     <button data-screen="settings"><span class="pip"></span><svg class="i" viewBox="0 0 24 24"><path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12M20 18h0"/><circle cx="16" cy="6" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="18" cy="18" r="2"/></svg>Settings</button>
   </nav>
 </div>

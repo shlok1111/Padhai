@@ -1157,9 +1157,9 @@ async function lookupMeaning(term, context, { aiOnly = false } = {}) {
   const out = { term: t, options: [], phonetic: '', audio: '' };
   const tasks = [];
   if (S.aiKey) tasks.push((async () => {
-    const a = await gemini(`Meaning of the term "${t}" for an MBA student.` +
-      (context ? ` It appears in this passage — explain ONLY the sense used here:\n<<<${context.slice(0, 900)}>>>\n` : ` Give the sense used in business/management; if the everyday meaning differs, add it in one short line.`) +
-      ` Reply in at most 2 short sentences, then one example starting with "e.g.". Plain text, no preamble, don't repeat the term as a heading.`);
+    const a = await gemini(`What does "${t}" mean? Answer in ONE short, plain-English sentence of at most 15 words, like a learner's dictionary.` +
+      (context ? ` Give the sense it has in this passage:\n<<<${context.slice(0, 900)}>>>\n` : ` Give its most common meaning.`) +
+      ` No example, no preamble, don't repeat the word.`);
     if (a.trim()) out.options.unshift({ text: a.trim(), source: context ? 'AI, using the page' : 'AI' });
   })().catch(() => {}));
   if (short && !aiOnly) {
@@ -1172,7 +1172,7 @@ async function lookupMeaning(term, context, { aiOnly = false } = {}) {
         out.audio ||= e.phonetics?.find(p => p.audio)?.audio || '';
         for (const m of e.meanings) for (const def of m.definitions.slice(0, 2)) {
           if (out.options.filter(o => o.source === 'Dictionary').length >= 5) break;
-          out.options.push({ text: `(${m.partOfSpeech}) ${def.definition}${def.example ? '\ne.g. ' + def.example : ''}`, source: 'Dictionary' });
+          out.options.push({ text: `(${m.partOfSpeech}) ${def.definition}`, source: 'Dictionary' });
         }
       }
     })().catch(() => {}));
@@ -1343,6 +1343,7 @@ function setTheme(t) {
 function initSettingsUI() {
   $('#themeSelect').value = S.theme; $('#themeSelect').onchange = e => setTheme(e.target.value);
   $('#voiceSel').value = S.voice || 'en-IN'; $('#voiceSel').onchange = e => { S.voice = e.target.value; saveSettings(); speak('pronunciation'); };
+  $('#deviceName').value = DEVICE.name; $('#deviceName').onchange = e => { DEVICE.name = e.target.value.trim() || DEVICE.name; localStorage.setItem('padhai.device', JSON.stringify(DEVICE)); Object.keys(STATS.days).forEach(k => STATS.dirty[k] = 1); saveStats(); window.Sync?.soon(); };
   $('#userName').value = S.userName || ''; $('#userName').oninput = e => { S.userName = e.target.value.trim(); saveSettings(); };
   $('#goalMin').value = S.goalMin; $('#goalMin').onchange = e => { S.goalMin = Math.max(5, +e.target.value || 30); saveSettings(); renderToday(); };
   $('#pdfInvert').checked = S.pdfInvert; $('#pdfInvert').onchange = e => { S.pdfInvert = e.target.checked; saveSettings(); setTheme(S.theme); };
@@ -1367,6 +1368,20 @@ function initSettingsUI() {
     $('#aiModel').value = S.aiModel || '';
   };
   fillModels();
+  const longOnes = () => NOTES.filter(n => n.kind === 'word' && (n.answer || '').length > 110);
+  const updShort = window.updShort = () => { const n = longOnes().length; $('#shortenBtn').textContent = n ? `Shorten ${n} long saved meaning${n > 1 ? 's' : ''}` : 'Saved meanings are short'; $('#shortenBtn').disabled = !n; };
+  updShort();
+  $('#shortenBtn').onclick = async () => {
+    const list = longOnes(); let k = 0;
+    for (const n of list) {
+      $('#shortenBtn').textContent = `Shortening ${++k} of ${list.length}…`;
+      let a = n.answer.split('\n').filter(l => !/^\s*e\.g\./i.test(l)).join(' ').trim();      // drop example lines
+      if (a.length > 110 && S.aiKey) { try { a = (await gemini(`Shorten this meaning of "${n.text}" to ONE plain sentence of at most 15 words. Keep the meaning. No preamble:\n${a}`)).trim() || a; } catch {} }
+      else if (a.length > 110) a = a.split(/(?<=[.;])\s/)[0];
+      n.answer = a; await DB.put('notes', n);
+    }
+    toast(`Shortened ${list.length} meaning${list.length > 1 ? 's' : ''}`); updShort();
+  };
   $('#aiModel').onchange = e => { S.aiModel = e.target.value; saveSettings(); toast(S.aiModel ? 'Will try ' + S.aiModel + ' first' : 'Auto'); };
   $('#cleanCat').value = S.cleanCat; $('#cleanCat').onchange = e => { S.cleanCat = e.target.value.trim(); saveSettings(); };
   $('#cleanDays').value = S.cleanDays; $('#cleanDays').onchange = e => { S.cleanDays = e.target.value; saveSettings(); autoClean(); };
@@ -1454,16 +1469,15 @@ function startSession() {
   const iv = setInterval(() => {
     if (!R || document.hidden || Date.now() - R.lastActive > 90000) return;
     R.item.timeSpent = (R.item.timeSpent || 0) + 15; R.sess.sec += 15;
-    const k = dayKey(); STATS.days[k] = (STATS.days[k] || 0) + 15;
-    localStorage.setItem(STATS_KEY, JSON.stringify(STATS));
+    addReadingTime(R.item.id, 15);
     saveProgressDebounced();
   }, 15000);
   R.cleanup.push(() => { clearInterval(iv); evs.forEach(ev => body.removeEventListener(ev, markActive, { capture: true })); });
 }
 function streak() {
   const min = 5 * 60; let n = 0; const d = new Date();
-  if ((STATS.days[dayKey(d)] || 0) < min) d.setDate(d.getDate() - 1);   // today not done yet doesn't break it
-  while ((STATS.days[dayKey(d)] || 0) >= min) { n++; d.setDate(d.getDate() - 1); }
+  if (dayTotal(dayKey(d)) < min) d.setDate(d.getDate() - 1);   // today not done yet doesn't break it
+  while (dayTotal(dayKey(d)) >= min) { n++; d.setDate(d.getDate() - 1); }
   return n;
 }
 // Estimated time left, from your own reading speed on this item
@@ -1476,14 +1490,15 @@ function timeLeft(i) {
   const f = i.maxFrac || 0; if (f < 0.05 || f >= 0.985) return 0;
   return Math.round(i.timeSpent / f * (1 - f));
 }
+document.getElementById('todayCard').addEventListener('click', () => switchScreen('progress'));
 function renderToday() {
   if (!ITEMS.length) { $('#todayCard').innerHTML = ''; return; }
-  const goal = (S.goalMin || 30) * 60, sec = STATS.days[dayKey()] || 0, st = streak();
-  const days = [...Array(7)].map((_, k) => { const d = new Date(); d.setDate(d.getDate() - (6 - k)); return { v: STATS.days[dayKey(d)] || 0, d }; });
+  const goal = (S.goalMin || 30) * 60, sec = dayTotal(dayKey()), st = streak();
+  const days = [...Array(7)].map((_, k) => { const d = new Date(); d.setDate(d.getDate() - (6 - k)); return { v: dayTotal(dayKey(d)), d }; });
   const max = Math.max(goal, ...days.map(x => x.v));
   const bars = days.map((x, k) => `<span class="${k === 6 ? 'now' : x.v >= goal ? 'met' : ''}" style="height:${Math.max(4, Math.round(x.v / max * 40))}px"
     title="${x.d.toLocaleDateString(undefined, { weekday: 'short' })}: ${fmtDur(x.v)}"></span>`).join('');
-  $('#todayCard').innerHTML = `<div class="today">
+  $('#todayCard').innerHTML = `<div class="today" role="button" tabindex="0" title="See your reading time">
     <div><div class="num">${Math.floor(sec / 60)}</div><div class="lbl">of ${S.goalMin || 30} min today</div></div>
     <div class="week" aria-label="Reading time, last 7 days">${bars}</div>
     <div class="streak">${st ? `<b>${st}</b>${st === 1 ? 'day' : 'days'} in a row` : 'Read 5 min to start a streak'}</div>
@@ -1492,7 +1507,7 @@ function renderToday() {
 
 // After a reading session: what you did, and how far today's goal is (the marker sweeps across it)
 function showSessionSummary(s) {
-  const today = STATS.days[dayKey()] || 0, goal = (S.goalMin || 30) * 60;
+  const today = dayTotal(dayKey()), goal = (S.goalMin || 30) * 60;
   const pct = Math.min(100, Math.round(today / goal * 100)), pages = s.type === 'pdf' ? s.seenNow - s.seen0 : null;
   const body = openSheet(`<div class="session">
     <h3>${esc(s.title)}</h3>
@@ -1505,6 +1520,119 @@ function showSessionSummary(s) {
     <p class="goal"><span class="hl" style="--p:${pct}%">${today >= goal ? "Today's goal reached" : `${fmtDur(goal - today)} left for today's goal`}</span></p>
     <div class="actions"><button class="btn primary" id="sessDone">Done</button></div></div>`);
   $('#sessDone', body).onclick = closeSheet;
+}
+
+/* ---------------- 17. PROGRESS: reading time by day, device and book ---------------- */
+// Each device keeps its own minutes (STATS) and syncs them; other devices' minutes arrive in REMOTE.
+const DEVICE = (() => {
+  let d = JSON.parse(localStorage.getItem('padhai.device') || 'null');
+  if (!d) {
+    const ua = navigator.userAgent;
+    const name = /iPhone/.test(ua) ? 'iPhone' : /iPad/.test(ua) ? 'iPad' : /Android/.test(ua) ? (/Mobile/.test(ua) ? 'Phone' : 'Tablet')
+      : /Windows/.test(ua) ? 'Laptop' : /Mac/.test(ua) ? 'Mac' : /Linux|CrOS/.test(ua) ? 'Computer' : 'This device';
+    d = { id: uid(), name };
+    localStorage.setItem('padhai.device', JSON.stringify(d));
+  }
+  return d;
+})();
+const REMOTE_KEY = 'padhai.remoteStats';
+let REMOTE = JSON.parse(localStorage.getItem(REMOTE_KEY) || '{}');     // { deviceId: { name, days: { day: { s, items: { id: { s, t } } } } } }
+if (!STATS.v2) { STATS.items = STATS.items || {}; STATS.dirty = {}; Object.keys(STATS.days).forEach(k => STATS.dirty[k] = 1); STATS.v2 = true; saveStats(); }
+function saveStats() { localStorage.setItem(STATS_KEY, JSON.stringify(STATS)); }
+function addReadingTime(itemId, sec) {
+  const k = dayKey();
+  STATS.days[k] = (STATS.days[k] || 0) + sec;
+  (STATS.items[k] ||= {})[itemId] = (STATS.items[k][itemId] || 0) + sec;
+  STATS.dirty[k] = 1; saveStats();
+}
+// total across all your devices for one day
+function dayTotal(k) {
+  let s = STATS.days[k] || 0;
+  for (const d of Object.values(REMOTE)) s += d.days?.[k]?.s || 0;
+  return s;
+}
+
+// Device colours: fixed order (this device first), validated for colour-blind separation in light & dark
+const DEV_COLORS = { light: ['#257de0', '#f47230', '#00b894'], dark: ['#338ced', '#e76624', '#00a888'] };
+function devices() {
+  const list = [{ id: DEVICE.id, name: DEVICE.name + ' (this one)', days: Object.fromEntries(Object.entries(STATS.days).map(([k, s]) => [k, { s, items: STATS.items[k] || {} }])) }];
+  Object.entries(REMOTE).forEach(([id, d]) => list.push({ id, name: d.name, days: d.days || {} }));
+  // same order (and so the same colour) for a device on every screen: sort by its permanent id
+  list.sort((a, b) => a.id.localeCompare(b.id));
+  const pal = DEV_COLORS[S.theme === 'dark' ? 'dark' : 'light'];
+  list.forEach((d, k) => d.color = pal[Math.min(k, 2)]);
+  return list;
+}
+
+function renderProgress() {
+  const range = S.progRange || 'week', devs = devices();
+  const allKeys = [...new Set(devs.flatMap(d => Object.keys(d.days)))].sort();
+  const today = new Date();
+  const dayList = (n) => [...Array(n)].map((_, k) => { const d = new Date(today); d.setDate(d.getDate() - (n - 1 - k)); return d; });
+  // buckets: days (week/month) or weeks (all time)
+  let buckets;
+  if (range === 'all') {
+    const first = allKeys[0] ? new Date(allKeys[0] + 'T00:00') : today;
+    const weeks = Math.min(26, Math.max(4, Math.ceil((today - first) / (7 * 864e5)) + 1));
+    buckets = [...Array(weeks)].map((_, w) => {
+      const end = new Date(today); end.setDate(end.getDate() - 7 * (weeks - 1 - w));
+      const days = [...Array(7)].map((_, k) => { const d = new Date(end); d.setDate(d.getDate() - (6 - k)); return dayKey(d); });
+      return { keys: days, label: w % 4 === 0 ? end.toLocaleDateString(undefined, { day: 'numeric', month: 'short' }) : '', title: 'Week to ' + end.toLocaleDateString(undefined, { day: 'numeric', month: 'short' }) };
+    });
+  } else {
+    const n = range === 'week' ? 7 : 30;
+    buckets = dayList(n).map((d, k) => ({ keys: [dayKey(d)],
+      label: n === 7 ? d.toLocaleDateString(undefined, { weekday: 'narrow' }) : (k % 5 === 4 || k === n - 1 ? String(d.getDate()) : ''),
+      title: d.toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short' }) }));
+  }
+  const rangeKeys = new Set(buckets.flatMap(b => b.keys));
+  const devTotal = devs.map(d => [...rangeKeys].reduce((a, k) => a + (d.days[k]?.s || 0), 0));
+  const total = devTotal.reduce((a, b) => a + b, 0);
+  const perBucket = buckets.map(b => devs.map(d => b.keys.reduce((a, k) => a + (d.days[k]?.s || 0), 0)));
+  const max = Math.max(1, ...perBucket.map(x => x.reduce((a, b) => a + b, 0)), range !== 'all' ? (S.goalMin || 30) * 60 : 0);
+  const daysCounted = range === 'all' ? Math.max(1, Math.round((today - new Date((allKeys[0] || dayKey()) + 'T00:00')) / 864e5) + 1) : rangeKeys.size;
+  const best = buckets.map((b, i) => [b, perBucket[i].reduce((a, c) => a + c, 0)]).sort((a, b) => b[1] - a[1])[0];
+  // books
+  const books = {};
+  for (const d of devs) for (const k of rangeKeys) for (const [id, v] of Object.entries(d.days[k]?.items || {})) {
+    const s = typeof v === 'number' ? v : v.s, t = (typeof v === 'object' && v.t) || ITEMS.find(i => i.id === id)?.title || 'A removed book';
+    (books[id] ||= { s: 0, t }).s += s;
+  }
+  const bookList = Object.values(books).sort((a, b) => b.s - a.s).slice(0, 8), bookMax = Math.max(1, ...bookList.map(b => b.s));
+  const showDevs = devs.filter((d, k) => devTotal[k] > 0 || k === 0);
+  const goalPct = range !== 'all' ? (S.goalMin || 30) * 60 / max * 100 : null;
+
+  $('#progressBody').innerHTML = `
+    <div class="seg prog-range">${[['week', 'This week'], ['month', '30 days'], ['all', 'All time']].map(([v, l]) => `<button data-r="${v}" class="${range === v ? 'on' : ''}">${l}</button>`).join('')}</div>
+    ${total ? `
+    <div class="prog-hero">
+      <div class="big">${fmtDur(total)}</div>
+      <div class="prog-facts">
+        <div><b>${fmtDur(Math.round(total / daysCounted))}</b>a day on average</div>
+        <div><b>${streak()}</b>${streak() === 1 ? 'day' : 'days'} in a row</div>
+        ${best && best[1] ? `<div><b>${fmtDur(best[1])}</b>best: ${esc(best[0].title)}</div>` : ''}
+      </div>
+    </div>
+    <div class="legend">${showDevs.map(d => { const k = devs.indexOf(d); return `<span><i style="background:${d.color}"></i>${esc(d.name)} <b>${fmtDur(devTotal[k])}</b>${total ? ` (${Math.round(devTotal[k] / total * 100)}%)` : ''}</span>`; }).join('')}</div>
+    <div class="chart" role="img" aria-label="Reading time ${range === 'all' ? 'per week' : 'per day'}, split by device">
+      ${goalPct !== null ? `<div class="goal-line" style="bottom:${goalPct}%"><span>goal ${S.goalMin || 30} min</span></div>` : ''}
+      ${buckets.map((b, i) => `<button class="col" data-i="${i}" aria-label="${esc(b.title)}: ${fmtDur(perBucket[i].reduce((a, c) => a + c, 0))}">
+          <span class="stack">${devs.map((d, k) => perBucket[i][k] ? `<span style="height:${perBucket[i][k] / max * 100}%;background:${d.color}"></span>` : '').reverse().join('')}</span>
+          <span class="xl">${b.label}</span></button>`).join('')}
+    </div>
+    <p class="chart-detail muted small" id="chartDetail">Tap a bar to see that ${range === 'all' ? 'week' : 'day'}.</p>
+    <h3 class="prog-h">Where the time went</h3>
+    ${bookList.length ? `<ul class="book-time">${bookList.map(b => `<li><div class="bt-row"><span>${esc(b.t)}</span><b>${fmtDur(b.s)}</b></div><div class="bt-bar"><span style="width:${b.s / bookMax * 100}%"></span></div></li>`).join('')}</ul>`
+      : '<p class="muted">Time from before this update was counted without book names, so books show up from now on.</p>'}
+    ` : `<div class="empty"><p class="big">No reading time ${range === 'week' ? 'this week' : range === 'month' ? 'in the last 30 days' : 'yet'}</p><p>Open a book and Padhai counts the time for you, on every device you're logged in on.</p></div>`}
+    <p class="muted small prog-note">Time counts while a book is open and you've touched or scrolled in the last 90 seconds. Other devices appear after they sync${window.Sync?.user ? '' : ' (log in under Settings → Cloud sync)'}.</p>`;
+  $$('#progressBody [data-r]').forEach(b => b.onclick = () => { S.progRange = b.dataset.r; saveSettings(); renderProgress(); });
+  $$('#progressBody .col').forEach(c => c.onclick = () => {
+    const i = +c.dataset.i, parts = devs.map((d, k) => perBucket[i][k] ? `${d.name.replace(' (this one)', '')} ${fmtDur(perBucket[i][k])}` : '').filter(Boolean);
+    const tot = perBucket[i].reduce((a, b) => a + b, 0);
+    $$('#progressBody .col').forEach(x => x.classList.toggle('sel', x === c));
+    $('#chartDetail').textContent = `${buckets[i].title}: ${tot ? fmtDur(tot) + (parts.length > 1 ? ' (' + parts.join(', ') + ')' : ' on ' + parts[0]) : 'no reading'}`;
+  });
 }
 
 /* ---------------- 14. READER EXTRAS: auto-hide bars, pinch zoom ---------------- */
@@ -1732,13 +1860,14 @@ function switchScreen(name) {
   currentScreen = name;
   $$('.screen').forEach(s => s.classList.toggle('active', s.id === 'screen-' + name));
   $$('.bottomnav button').forEach(b => b.classList.toggle('active', b.dataset.screen === name));
-  $('#screenTitle').textContent = name === 'library' ? greeting() : { notebook: 'Notebook', settings: 'Settings' }[name];
+  $('#screenTitle').textContent = name === 'library' ? greeting() : { notebook: 'Notebook', settings: 'Settings', progress: 'Progress' }[name];
   $('#screenSub').textContent = name === 'library' ? new Date().toLocaleDateString(undefined, { weekday: 'long', day: 'numeric', month: 'long' })
     : name === 'notebook' ? `${NOTES.length} saved, ${dueCards().length} due for revision` : '';
-  $('#fab').classList.toggle('hidden', name === 'settings');
+  $('#fab').classList.toggle('hidden', name === 'settings' || name === 'progress');
   $('#searchToggle').classList.toggle('hidden', name !== 'library');
   if (name === 'notebook') renderNotebook();
-  if (name === 'settings') { updateStorage(); window.Sync?.renderSettings(); }
+  if (name === 'progress') renderProgress();
+  if (name === 'settings') { updateStorage(); window.Sync?.renderSettings(); window.updShort?.(); }
 }
 $$('.bottomnav button').forEach(b => b.onclick = () => switchScreen(b.dataset.screen));
 $('#searchToggle').onclick = () => { const s = $('#searchBox'); s.classList.toggle('hidden'); if (!s.classList.contains('hidden')) s.focus(); else { s.value = ''; query = ''; renderLibrary(); } };
