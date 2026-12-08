@@ -1863,7 +1863,7 @@ function nextReview(n, rating) {
   if (rating === 'hard') return { box, days: Math.max(1, Math.round(BOX_DAYS[box] / 2)) };
   const nb = Math.min(5, box + 1); return { box: nb, days: BOX_DAYS[nb] };
 }
-const inDays = (d) => d === 0 ? 'again now' : d === 1 ? 'tomorrow' : `in ${d} days`;
+const inDays = (d) => d === 0 ? 'this session' : d === 1 ? 'tomorrow' : `in ${d} days`;
 $('#reviseBtn').onclick = () => {
   const deck = dueCards().slice(0, 20), tally = { again: 0, hard: 0, good: 0 }, requeued = new Set();
   let k = 0;
