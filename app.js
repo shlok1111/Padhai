@@ -1006,6 +1006,7 @@ function noteCard(n, opts = {}) {
     ${n.phonetic ? `<div class="phon">${esc(n.phonetic)}</div>` : ''}
     ${src && !opts.hideSrc ? `<div class="src" data-open="${n.itemId}" data-page="${n.page || ''}">${src}</div>` : ''}
     <textarea data-ans="${n.id}" placeholder="${n.pending ? 'Finding meaning…' : n.kind === 'word' ? 'Meaning… (or tap Meaning)' : n.kind === 'note' ? 'Note…' : 'Answer…'}">${esc(n.answer)}</textarea>
+    ${n.kind === 'word' ? `<div class="example" contenteditable="plaintext-only" spellcheck="false" data-ex="${n.id}" data-ph="Add an everyday example sentence">${esc(n.example || '')}</div>` : ''}
     <div class="actions">
       ${n.kind === 'word' ? `<button data-a="meaning">${n.answer ? 'Other meanings' : 'Find meaning'}</button>` : ''}
       ${n.kind !== 'note' ? `<button data-a="ai">Ask AI</button>` : ''}
@@ -1018,6 +1019,10 @@ function wireNotes(container) {
   $$('textarea[data-ans]', container).forEach(t => t.oninput = debounce(async () => {
     const n = NOTES.find(x => x.id === t.dataset.ans); n.answer = t.value; await DB.put('notes', n);
   }, 500));
+  $$('[data-ex]', container).forEach(el => el.onblur = async () => {
+    const n = NOTES.find(x => x.id === el.dataset.ex), t = el.innerText.trim();
+    if (n && t !== (n.example || '')) { n.example = t; await DB.put('notes', n); }
+  });
   $$('[data-edit]', container).forEach(el => el.onblur = async () => {
     const n = NOTES.find(x => x.id === el.dataset.edit), t = el.innerText.trim();
     if (n && t && t !== n.text) { n.text = t; await DB.put('notes', n); toast('Updated'); }
@@ -1157,10 +1162,12 @@ async function lookupMeaning(term, context, { aiOnly = false } = {}) {
   const out = { term: t, options: [], phonetic: '', audio: '' };
   const tasks = [];
   if (S.aiKey) tasks.push((async () => {
-    const a = await gemini(`What does "${t}" mean? Answer in ONE short, plain-English sentence of at most 15 words, like a learner's dictionary.` +
-      (context ? ` Give the sense it has in this passage:\n<<<${context.slice(0, 900)}>>>\n` : ` Give its most common meaning.`) +
-      ` No example, no preamble, don't repeat the word.`);
-    if (a.trim()) out.options.unshift({ text: a.trim(), source: context ? 'AI, using the page' : 'AI' });
+    const a = await gemini(`What does "${t}" mean?` +
+      (context ? ` Use the sense it has in this passage:\n<<<${context.slice(0, 900)}>>>\n` : ` Use its most common meaning.`) +
+      ` Reply in exactly two lines, plain text, no labels or preamble:\nLine 1: the meaning in ONE short, plain-English sentence (max 15 words), like a learner's dictionary; don't repeat the word.\n` +
+      `Line 2: one natural everyday-life sentence that uses "${t}" in that sense (max 15 words).`);
+    const [m, ex] = splitMeaning(a);
+    if (m) out.options.unshift({ text: m, example: ex, source: context ? 'AI, using the page' : 'AI' });
   })().catch(() => {}));
   if (short && !aiOnly) {
     tasks.push((async () => {
@@ -1172,7 +1179,7 @@ async function lookupMeaning(term, context, { aiOnly = false } = {}) {
         out.audio ||= e.phonetics?.find(p => p.audio)?.audio || '';
         for (const m of e.meanings) for (const def of m.definitions.slice(0, 2)) {
           if (out.options.filter(o => o.source === 'Dictionary').length >= 5) break;
-          out.options.push({ text: `(${m.partOfSpeech}) ${def.definition}`, source: 'Dictionary' });
+          out.options.push({ text: `(${m.partOfSpeech}) ${def.definition}`, example: def.example || '', source: 'Dictionary' });
         }
       }
     })().catch(() => {}));
@@ -1195,13 +1202,27 @@ async function lookupMeaning(term, context, { aiOnly = false } = {}) {
   return out;
 }
 
+// AI reply → [meaning, example]
+function splitMeaning(a) {
+  const lines = (a || '').split('\n').map(l => l.replace(/^\s*(line\s*\d\s*:|meaning\s*:|example\s*:|e\.g\.,?|[-•*]|\d[.)])\s*/i, '').replace(/^["“]|["”]$/g, '').trim()).filter(Boolean);
+  return [lines[0] || '', lines.slice(1).join(' ')];
+}
+// One everyday sentence using the word in the given sense
+async function exampleFor(word, meaning) {
+  try {
+    const a = await gemini(`Write ONE natural everyday-life sentence (max 15 words) that uses "${word}" in this sense: ${meaning}. Only the sentence, no quotes.`);
+    return a.trim().split('\n')[0].replace(/^["“]|["”]$/g, '');
+  } catch { return ''; }
+}
+
 // Fill a saved word's meaning in the background (best guess; tap "Meanings" on the card to pick another)
 async function fillMeaning(n) {
   n.pending = true; refreshNoteViews();
   const t = cleanTerm(n.text); if (t && t !== n.text) n.text = t;
   const r = await lookupMeaning(n.text, n.context);
   delete n.pending;
-  if (r.best && !n.answer) { n.answer = r.best.text; n.meaningSrc = r.best.source; }
+  if (r.best && !n.answer) { n.answer = r.best.text; n.meaningSrc = r.best.source; if (r.best.example) n.example = r.best.example; }
+  if (n.answer && !n.example && S.aiKey) n.example = await exampleFor(n.text, n.answer);
   if (r.phonetic) n.phonetic = r.phonetic;
   await DB.put('notes', n); refreshNoteViews();
   return !!r.best;
@@ -1282,12 +1303,14 @@ async function showMeaning(s) {
     return;
   }
   $('#mList', body).innerHTML = `<p class="muted small">${r.options.length > 1 ? 'Tap the meaning that fits to save it.' : 'Tap to save it.'}</p>
-    <ul class="meanings">${r.options.map((o, k) => `<li data-k="${k}"><div>${esc(o.text)}</div><span class="src">${esc(o.source)}</span></li>`).join('')}</ul>`;
+    <ul class="meanings">${r.options.map((o, k) => `<li data-k="${k}"><div>${esc(o.text)}</div>${o.example ? `<span class="ex">“${esc(o.example)}”</span>` : ''}<span class="src">${esc(o.source)}</span></li>`).join('')}</ul>`;
   $$('.meanings li', body).forEach(li => li.onclick = async () => {
     const o = r.options[+li.dataset.k];
-    if (s.noteId) { const n = NOTES.find(x => x.id === s.noteId); n.answer = o.text; n.meaningSrc = o.source; if (r.phonetic) n.phonetic = r.phonetic; await DB.put('notes', n); }
-    else await addNote({ kind: 'word', text: term, answer: o.text, meaningSrc: o.source, phonetic: r.phonetic, page: s.page, context: s.context });
+    let n;
+    if (s.noteId) { n = NOTES.find(x => x.id === s.noteId); n.answer = o.text; n.example = o.example || ''; n.meaningSrc = o.source; if (r.phonetic) n.phonetic = r.phonetic; await DB.put('notes', n); }
+    else n = await addNote({ kind: 'word', text: term, answer: o.text, example: o.example || '', meaningSrc: o.source, phonetic: r.phonetic, page: s.page, context: s.context });
     closeSheet(); toast('Saved'); refreshNoteViews();
+    if (!n.example && S.aiKey) { n.example = await exampleFor(n.text, n.answer); if (n.example) { await DB.put('notes', n); refreshNoteViews(); } }
   });
 }
 
@@ -1381,6 +1404,19 @@ function initSettingsUI() {
       n.answer = a; await DB.put('notes', n);
     }
     toast(`Shortened ${list.length} meaning${list.length > 1 ? 's' : ''}`); updShort();
+  };
+  const noEx = () => NOTES.filter(n => n.kind === 'word' && n.answer && !n.example);
+  const updEx = window.updEx = () => { const n = noEx().length; $('#exampleBtn').textContent = n ? `Add everyday examples to ${n} saved word${n > 1 ? 's' : ''}` : 'All saved words have examples'; $('#exampleBtn').disabled = !n; };
+  updEx();
+  $('#exampleBtn').onclick = async () => {
+    if (!S.aiKey) return toast('Needs your Gemini key (above)');
+    const list = noEx(); let k = 0, done = 0;
+    for (const n of list) {
+      $('#exampleBtn').textContent = `Writing ${++k} of ${list.length}…`;
+      const ex = await exampleFor(n.text, n.answer);
+      if (ex) { n.example = ex; await DB.put('notes', n); done++; }
+    }
+    toast(`Added ${done} example${done === 1 ? '' : 's'}`); updEx();
   };
   $('#aiModel').onchange = e => { S.aiModel = e.target.value; saveSettings(); toast(S.aiModel ? 'Will try ' + S.aiModel + ' first' : 'Auto'); };
   $('#cleanCat').value = S.cleanCat; $('#cleanCat').onchange = e => { S.cleanCat = e.target.value.trim(); saveSettings(); };
@@ -1828,7 +1864,7 @@ $('#reviseBtn').onclick = () => {
     const body = openSheet(`<div class="flash">
       <div class="count">${k + 1} / ${deck.length} · ${n.kind}${n.itemTitle ? ' · ' + esc(n.itemTitle) : ''}</div>
       <div class="front">${esc(n.text)}${n.kind === 'word' ? ` <button class="icon-btn say" id="fSay" aria-label="Hear it">${SPEAK_SVG}</button>` : ''}</div>
-      <div class="back hidden" id="fBack">${esc(n.answer)}</div>
+      <div class="back hidden" id="fBack">${esc(n.answer)}${n.example ? `<div class="fex">“${esc(n.example)}”</div>` : ''}</div>
       <div class="grow"></div>
       <div class="actions" id="fShowRow"><button class="btn primary" id="fShow">Show answer</button></div>
       <div class="actions hidden" id="fRate"><button class="btn" id="fAgain">Again</button><button class="btn primary" id="fGot">Got it ✓</button></div></div>`);
@@ -1867,7 +1903,7 @@ function switchScreen(name) {
   $('#searchToggle').classList.toggle('hidden', name !== 'library');
   if (name === 'notebook') renderNotebook();
   if (name === 'progress') renderProgress();
-  if (name === 'settings') { updateStorage(); window.Sync?.renderSettings(); window.updShort?.(); }
+  if (name === 'settings') { updateStorage(); window.Sync?.renderSettings(); window.updShort?.(); window.updEx?.(); }
 }
 $$('.bottomnav button').forEach(b => b.onclick = () => switchScreen(b.dataset.screen));
 $('#searchToggle').onclick = () => { const s = $('#searchBox'); s.classList.toggle('hidden'); if (!s.classList.contains('hidden')) s.focus(); else { s.value = ''; query = ''; renderLibrary(); } };

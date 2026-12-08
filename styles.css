@@ -427,3 +427,11 @@ body[data-theme="dark"] .selbar, body[data-theme="dark"] .toast { background: #2
 .bt-bar span { display: block; height: 100%; background: var(--marker); border-radius: 3px; }
 .prog-note { margin: 6px 0 20px; }
 @media (min-width: 900px) { #progressBody { max-width: 760px; } .chart { height: 220px; } }
+
+/* ===== v12: everyday example under the meaning ===== */
+.note .example { font: italic 14.5px/1.55 var(--serif); color: var(--muted); padding: 0 0 4px 15px; margin: -4px 0 8px; outline: none; border-radius: 4px; }
+.note .example:not(:empty)::before { content: 'e.g. '; font-style: normal; font-family: var(--sans); font-size: 12px; }
+.note .example:empty::before { content: attr(data-ph); font-style: normal; font-family: var(--sans); font-size: 13px; opacity: .6; }
+.note .example:focus { background: var(--bg); }
+.flash .fex { margin-top: 10px; font-style: italic; color: var(--muted); }
+.meanings li .ex { display: block; margin-top: 6px; font-style: italic; color: var(--muted); }
