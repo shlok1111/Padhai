@@ -1853,30 +1853,50 @@ function dueCards() {
   return NOTES.filter(n => n.kind !== 'note' && (n.answer || '').trim() && (n.due || 0) <= now)
     .sort((a, b) => (a.due || 0) - (b.due || 0) || (a.box || 0) - (b.box || 0));
 }
+// Three answers, like Anki. No learning model behind it — just a fixed rule per button:
+//   Again → back to the start, and you see it again at the end of this session
+//   Hard  → stays at the same level, comes back in about half the usual time
+//   Got it → moves up a level (1 → 3 → 7 → 14 → 30 days)
+function nextReview(n, rating) {
+  const box = n.box || 0;
+  if (rating === 'again') return { box: 0, days: 0 };
+  if (rating === 'hard') return { box, days: Math.max(1, Math.round(BOX_DAYS[box] / 2)) };
+  const nb = Math.min(5, box + 1); return { box: nb, days: BOX_DAYS[nb] };
+}
+const inDays = (d) => d === 0 ? 'again now' : d === 1 ? 'tomorrow' : `in ${d} days`;
 $('#reviseBtn').onclick = () => {
-  const deck = dueCards().slice(0, 20); let k = 0, got = 0;
+  const deck = dueCards().slice(0, 20), tally = { again: 0, hard: 0, good: 0 }, requeued = new Set();
+  let k = 0;
   const show = () => {
     if (k >= deck.length) {
-      openSheet(`<div class="flash"><h3>Done 🎉</h3><p>${got} of ${deck.length} known. Cards you missed come back today; the rest return in a few days.</p><div class="grow"></div><div class="actions"><button class="btn primary" id="fDone">Close</button></div></div>`);
+      const first = deck.length - requeued.size;
+      openSheet(`<div class="flash"><h3>Done</h3>
+        <p>${first} ${first === 1 ? 'card' : 'cards'} revised: ${tally.good} got right, ${tally.hard} hard, ${tally.again} to relearn.</p>
+        <p class="muted small">Each card comes back when it's due, so tomorrow's set will be shorter.</p>
+        <div class="grow"></div><div class="actions"><button class="btn primary" id="fDone">Close</button></div></div>`);
       $('#fDone').onclick = () => { closeSheet(); renderNotebook(); }; return;
     }
-    const n = deck[k];
+    const n = deck[k], opt = { again: nextReview(n, 'again'), hard: nextReview(n, 'hard'), good: nextReview(n, 'good') };
     const body = openSheet(`<div class="flash">
-      <div class="count">${k + 1} / ${deck.length} · ${n.kind}${n.itemTitle ? ' · ' + esc(n.itemTitle) : ''}</div>
+      <div class="count">Card ${k + 1} of ${deck.length}${n.itemTitle ? ', from ' + esc(n.itemTitle) : ''}</div>
       <div class="front">${esc(n.text)}${n.kind === 'word' ? ` <button class="icon-btn say" id="fSay" aria-label="Hear it">${SPEAK_SVG}</button>` : ''}</div>
       <div class="back hidden" id="fBack">${esc(n.answer)}${n.example ? `<div class="fex">“${esc(n.example)}”</div>` : ''}</div>
       <div class="grow"></div>
       <div class="actions" id="fShowRow"><button class="btn primary" id="fShow">Show answer</button></div>
-      <div class="actions hidden" id="fRate"><button class="btn" id="fAgain">Again</button><button class="btn primary" id="fGot">Got it ✓</button></div></div>`);
+      <div class="rate3 hidden" id="fRate">
+        <button class="btn" data-r="again">Again<small>${inDays(opt.again.days)}</small></button>
+        <button class="btn" data-r="hard">Hard<small>${inDays(opt.hard.days)}</small></button>
+        <button class="btn primary" data-r="good">Got it<small>${inDays(opt.good.days)}</small></button>
+      </div></div>`);
     $('#fSay', body) && ($('#fSay', body).onclick = () => speak(n.text));
     $('#fShow', body).onclick = () => { $('#fBack').classList.remove('hidden'); $('#fShowRow').classList.add('hidden'); $('#fRate').classList.remove('hidden'); };
-    const rate = async (ok) => {
-      n.box = ok ? Math.min(5, (n.box || 0) + 1) : 0;
-      n.due = Date.now() + BOX_DAYS[n.box] * 864e5 - (ok ? 0 : 1);
-      n.reviewed = Date.now(); if (ok) got++;
+    $$('#fRate [data-r]', body).forEach(b => b.onclick = async () => {
+      const r = b.dataset.r, { box, days } = opt[r];
+      n.box = box; n.due = Date.now() + days * 864e5 - (days ? 0 : 1); n.reviewed = Date.now();
+      if (!requeued.has(n.id)) tally[r]++;
+      if (r === 'again' && !requeued.has(n.id)) { requeued.add(n.id); deck.push(n); }   // see it once more this session
       await DB.put('notes', n); k++; show();
-    };
-    $('#fAgain', body).onclick = () => rate(false); $('#fGot', body).onclick = () => rate(true);
+    });
   };
   show();
 };

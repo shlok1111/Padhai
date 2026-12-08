@@ -435,3 +435,8 @@ body[data-theme="dark"] .selbar, body[data-theme="dark"] .toast { background: #2
 .note .example:focus { background: var(--bg); }
 .flash .fex { margin-top: 10px; font-style: italic; color: var(--muted); }
 .meanings li .ex { display: block; margin-top: 6px; font-style: italic; color: var(--muted); }
+
+/* ===== v13: three-way rating ===== */
+.rate3 { display: grid; grid-template-columns: 1fr 1fr 1.2fr; gap: 8px; margin-top: 18px; }
+.rate3 .btn { padding: 10px 6px; display: flex; flex-direction: column; align-items: center; gap: 2px; }
+.rate3 .btn small { font-size: 11px; font-weight: 400; opacity: .75; }

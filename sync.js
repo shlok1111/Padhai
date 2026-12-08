@@ -70,6 +70,7 @@ const Sync = {
   // Turn "Keep in cloud" on/off for one item
   async setCloud(item, on) {
     if (!this.user) { toast('Log in under Settings → Cloud sync first'); return false; }
+    if (this.notOwner) { toast("This account can't use the cloud. The book stays on this device."); return false; }
     if (on && item.type !== 'link' && (item.size || 0) > MAX_UPLOAD) { toast(`Too big for the free cloud (${fmtSize(item.size)} > 50 MB)`, 4000); return false; }
     item.cloud = on; delete item.cloudError;
     if (!on) { delete item.uploadedAt; this.tombstone('items', item.id); }
@@ -91,8 +92,12 @@ const Sync = {
   },
 
   // ---------- the sync itself: pull newer rows, then push local changes ----------
+  // Is this a second account? The database only lets the owner's account store anything.
+  isLocked(e) { return e && (e.code === '42501' || /row-level security|permission denied|unauthorized|not allowed/i.test(e.message || e.error || String(e))); },
+  get notOwner() { return !!this.user && this.state.notOwnerFor === this.user.id; },
+
   async run() {
-    if (!this.sb || !this.user || !navigator.onLine) return;
+    if (!this.sb || !this.user || !navigator.onLine || this.notOwner) return;
     if (this.busy) { this.again = true; return; }
     this.busy = true;
     try {
@@ -102,7 +107,12 @@ const Sync = {
       await this.pushItems();
       await this.syncStats();
       this.state.lastSync = Date.now(); this.save();
-    } catch (e) { console.warn('sync', e); toast('Sync problem: ' + (e.message || e), 4000); }
+    } catch (e) {
+      if (this.isLocked(e)) {
+        this.state.notOwnerFor = this.user.id; this.save();
+        toast("This account can't use Padhai's cloud — it's private to its owner. Everything still works on this device.", 6000);
+      } else { console.warn('sync', e); toast('Sync problem: ' + (e.message || e), 4000); }
+    }
     finally {
       this.busy = false; this.renderSettings();
       if (this.again) { this.again = false; this.run(); }
@@ -187,6 +197,7 @@ const Sync = {
       const batch = rows.slice(k, k + 200);
       const { error } = await this.sb.from('notes').upsert(batch);
       if (!error) continue;
+      if (this.isLocked(error)) throw error;                    // not the owner's account: stop, don't retry row by row
       // one bad note shouldn't block the rest: retry one by one and skip only the broken one
       for (const row of batch) { const r = await this.sb.from('notes').upsert(row); if (r.error) { failed.add(row.id); console.warn('note sync', row.id, r.error.message); } }
     }
@@ -202,6 +213,7 @@ const Sync = {
         if (rec.blob.size > MAX_UPLOAD) { i.cloud = false; i.cloudError = 'too big'; await DB.put('items', i, true); toast(`"${i.title}" is over 50 MB, kept on this phone only`, 4500); continue; }
         toast(`Uploading "${i.title}" (${fmtSize(rec.blob.size)})…`, 60000);
         const { error } = await this.sb.storage.from('files').upload(this.path(i.id), rec.blob, { upsert: true, contentType: rec.blob.type || 'application/octet-stream' });
+        if (error && this.isLocked(error)) throw error;
         if (error) { i.cloudError = error.message; await DB.put('items', i, true); toast('Upload failed: ' + error.message, 4500); continue; }
         i.uploadedAt = Date.now(); toast('Uploaded ✓');
       }
@@ -255,6 +267,14 @@ const Sync = {
         <p id="sbMsg" class="small" style="margin-top:8px"></p>`;
       $('#sbIn').onclick = () => this.signIn($('#sbEmail').value.trim(), $('#sbPass').value);
       $('#sbUp').onclick = () => this.signUp($('#sbEmail').value.trim(), $('#sbPass').value);
+      return;
+    }
+    if (this.notOwner) {
+      el.innerHTML = `<h3>Cloud sync</h3>
+        <p>Signed in as <b>${esc(this.user.email)}</b></p>
+        <p class="muted">This account can't store anything in this Padhai's cloud: it's private to its owner. Your books, notes and progress still work fully on this device; they just don't sync.</p>
+        <div class="btnrow"><button class="btn" id="sbOut">Log out</button></div>`;
+      $('#sbOut').onclick = () => this.signOut();
       return;
     }
     const cloudItems = ITEMS.filter(i => i.cloud), used = cloudItems.reduce((a, i) => a + (i.size || 0), 0);
